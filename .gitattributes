@@ -9,6 +9,7 @@
 CMakeLists.txt text eol=lf
 *.py text eol=lf
 *.ps1 text eol=crlf
+*.sh text eol=lf
 *.md text eol=lf
 *.json text eol=lf
 *.yml text eol=lf

@@ -6,9 +6,42 @@ from pathlib import Path
 import subprocess
 import sys
 import zipfile
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_dual_release_checks_tag_pair_and_internal_tags(tmp_path):
+    spec = importlib.util.spec_from_file_location("assets", ROOT / "scripts/release_assets.py")
+    assets = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(assets)
+    version = (ROOT / "VERSION").read_text().strip()
+    tag = "v" + version
+    source = tmp_path / "inputs"
+    source.mkdir()
+    output = tmp_path / "out"
+    info = f"neuronbridge-{version}.dist-info"
+
+    def write(platform, internal):
+        with zipfile.ZipFile(source / f"neuronbridge-{version}-cp312-cp312-{platform}.whl", "w") as z:
+            z.writestr(info + "/WHEEL", f"Tag: cp312-cp312-{internal}\n")
+            z.writestr(info + "/METADATA", f"Version: {version}\n")
+
+    linux = "manylinux_2_31_x86_64"
+    write("win_amd64", "win_amd64")
+    with pytest.raises(ValueError):
+        assets.collect(source, output, tag)
+    write(linux, "win_amd64")
+    with pytest.raises(ValueError):
+        assets.collect(source, output, tag)
+    write(linux, linux)
+    (source / "raw").mkdir()
+    (source / "raw" / f"neuronbridge-{version}-cp312-cp312-win_amd64.whl").write_bytes(b"raw")
+    with pytest.raises(ValueError):
+        assets.collect(source, output, "v0")
+    assets.collect(source, output, tag)
+    assert len((output / "SHA256SUMS").read_text().splitlines()) == 2
 
 
 def load_wheel_inspector():
@@ -31,8 +64,8 @@ def test_release_versions_are_consistent():
     report = json.loads(completed.stdout)
     expected_version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
     assert set(report["versions"].values()) == {expected_version}
-    assert report["project_license_present"] is False
-    assert report["public_release_ready"] is False
+    assert report["project_license_present"] == (ROOT / "LICENSE").is_file()
+    assert report["public_release_ready"] == report["project_license_present"]
 
 
 def test_wheel_inspector_accepts_required_runtime_layout(tmp_path: Path):
@@ -101,7 +134,8 @@ def test_ci_separates_hosted_checks_from_cuda_release_runner():
     assert "runs-on: [self-hosted, Windows, X64, neuronbridge-cuda]" in cuda
     assert "validate_neuronbridge_wheel.ps1" in cuda
     assert "runs-on: [self-hosted, Linux, X64, neuronbridge-cuda]" in linux_cuda
-    assert "build_neuronbridge_wheel.sh" in linux_cuda
+    assert "release_linux.sh" in linux_cuda
+    assert "build_linux_focal_wheel.sh" in (ROOT / "scripts/release_linux.sh").read_text()
 
 
 def test_portable_bundle_owns_python_and_offline_dependencies():

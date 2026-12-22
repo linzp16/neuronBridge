@@ -59,6 +59,19 @@
         }
       ],
       "licensing_status": "review_required_before_public_redistribution"
+    },
+    {
+      "bundle_id": "neuronbridge-deps-linux-x86_64-gcc-cuda12-r2",
+      "platform_key": "linux-x86_64-gcc-cuda12",
+      "architecture": "x86_64",
+      "compiler_abi": "gcc",
+      "revision": 2,
+      "archive": "bundles/linux-x86_64-gcc-cuda12/neuronbridge-deps-linux-x86_64-gcc-cuda12-r2.tar",
+      "archive_size_bytes": 427919360,
+      "archive_sha256": "61087d6ae20e0781b394b8faf666afe278219ae06c539b8220c9ffbb768562e7",
+      "extract_root": "bundle",
+      "install_subdir": "linux-x86_64-gcc-cuda12/r2",
+      "licensing_status": "review_required_before_public_redistribution"
     }
   ],
   "status": "compatibility_bundle_validated"

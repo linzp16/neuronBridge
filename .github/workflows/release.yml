@@ -1,0 +1,85 @@
+name: dual-platform-release
+on:
+  workflow_dispatch:
+    inputs:
+      create_draft:
+        description: Create a GitHub draft from an existing version tag
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - id: version
+        env:
+          DRAFT: ${{ inputs.create_draft }}
+          APPROVED: ${{ vars.NR_REDISTRIBUTION_APPROVED_TAG }}
+        run: |
+          python scripts/check_release_metadata.py
+          tag="v$(cat VERSION)"
+          if [[ "$DRAFT" == true ]]; then
+            test "$GITHUB_REF" = "refs/tags/$tag"
+            python scripts/check_release_metadata.py --require-license
+            test "$APPROVED" = "$tag"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+  windows:
+    needs: preflight
+    uses: ./.github/workflows/windows-cuda-release.yml
+    with:
+      public_release: ${{ inputs.create_draft }}
+  linux:
+    needs: preflight
+    uses: ./.github/workflows/linux-cuda-release.yml
+  candidate:
+    needs: [preflight, windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: neuronbridge-*-cuda-${{ github.sha }}
+          path: inputs
+      - run: python scripts/release_assets.py collect inputs candidate "${{ needs.preflight.outputs.tag }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neuronbridge-candidate-${{ github.sha }}
+          path: candidate/
+          if-no-files-found: error
+  draft:
+    if: inputs.create_draft
+    needs: [candidate, preflight]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: neuronbridge-candidate-${{ github.sha }}
+          path: candidate
+      - working-directory: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes *.whl SHA256SUMS

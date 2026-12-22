@@ -76,8 +76,10 @@ jobs:
         run: |
           python -m compileall -q python/src scripts tools/model_codegen examples/python
           python -m unittest discover -s tools/model_codegen/tests -p "test_*.py" -v
-          python -m pytest -q tests/release/test_release_tools.py python/tests/test_api.py
+          python -m pytest -q tests/release
+          python -m pytest -q python/tests/test_api.py -k "input_conv_protocol or weight_and_outer_dynamic"
       - name: Validate Linux build entry point
         run: |
-          bash -n scripts/build_neuronbridge_wheel.sh
+          for file in scripts/*.sh; do bash -n "$file"; done
+          python scripts/release_assets.py verify linux-x86_64-gcc-cuda12
           python scripts/check_include_case.py

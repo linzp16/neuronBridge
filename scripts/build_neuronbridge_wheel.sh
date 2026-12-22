@@ -19,6 +19,13 @@ dependency_root="${NR_DEPENDENCY_ROOT:-${root}/dependencies/vendor/linux-x86_64-
 cuda_architectures="${NR_CUDA_ARCHITECTURES:-52;61;75;80;86;89}"
 wheel_platform="${NR_WHEEL_PLATFORM:-manylinux_2_28_x86_64}"
 
+if [[ "${dependency_mode^^}" != SYSTEM && -d "${dependency_root}/conda-meta" ]]; then
+  export NR_DEPENDENCY_ROOT="$(realpath "$dependency_root")"
+  export PATH="$NR_DEPENDENCY_ROOT/bin:$PATH"
+  export CMAKE_TOOLCHAIN_FILE="${root}/cmake/platforms/LinuxConda.cmake"
+  python_exe="${PYTHON_EXE:-$NR_DEPENDENCY_ROOT/bin/python3.12}"
+fi
+
 mkdir -p "${dist_dir}" "${raw_dir}" "${build_dir}"
 find "${raw_dir}" -maxdepth 1 -type f -name 'neuronbridge-*.whl' -delete
 find "${dist_dir}" -maxdepth 1 -type f -name 'neuronbridge-*.whl' -delete

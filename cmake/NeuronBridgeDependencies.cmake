@@ -47,22 +47,27 @@ if(NR_DEPENDENCY_MODE STREQUAL "BUNDLED" AND
 endif()
 
 set(_nr_use_bundled OFF)
-if(IS_DIRECTORY "${NR_DEPENDENCY_ROOT}")
+if(NOT NR_DEPENDENCY_MODE STREQUAL "SYSTEM" AND IS_DIRECTORY "${NR_DEPENDENCY_ROOT}")
   set(_nr_use_bundled ON)
 elseif(NR_DEPENDENCY_MODE STREQUAL "AUTO")
   message(STATUS "Bundled dependencies are unavailable; trying system packages")
 endif()
 
 if(_nr_use_bundled)
+  set(_nr_zmq_default "${NR_DEPENDENCY_ROOT}/zeromq")
   if(WIN32)
     set(_nr_pinocchio_default
         "${NR_DEPENDENCY_ROOT}/pinocchio-cpp/Library")
+  elseif(IS_DIRECTORY "${NR_DEPENDENCY_ROOT}/conda-meta")
+    # The Linux toolchain bundle installs all native dependencies in one prefix.
+    set(_nr_pinocchio_default "${NR_DEPENDENCY_ROOT}")
+    set(_nr_zmq_default "${NR_DEPENDENCY_ROOT}")
   else()
     set(_nr_pinocchio_default "${NR_DEPENDENCY_ROOT}/pinocchio")
   endif()
   set(NR_PINOCCHIO_PREFIX "${_nr_pinocchio_default}" CACHE PATH "" FORCE)
   set(NR_ZEROMQ_PREFIX
-      "${NR_DEPENDENCY_ROOT}/zeromq" CACHE PATH "" FORCE)
+      "${_nr_zmq_default}" CACHE PATH "" FORCE)
 
   list(PREPEND CMAKE_PREFIX_PATH
       "${NR_PINOCCHIO_PREFIX}"
@@ -83,6 +88,20 @@ if(_nr_use_bundled)
       NAMES zmq.h
       PATHS "${NR_ZEROMQ_PREFIX}/include"
       NO_DEFAULT_PATH REQUIRED)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NR_FOCAL_PREFIX)
+  # Link only the URDF model reader built with the baseline host compiler.
+  add_library(pinocchio::pinocchio_headers INTERFACE IMPORTED)
+  set_target_properties(pinocchio::pinocchio_headers PROPERTIES
+      INTERFACE_INCLUDE_DIRECTORIES "${NR_FOCAL_PREFIX}/include;${NR_FOCAL_PREFIX}/include/eigen3"
+      INTERFACE_COMPILE_DEFINITIONS "BOOST_MPL_LIMIT_LIST_SIZE=30;BOOST_MPL_LIMIT_VECTOR_SIZE=30;BOOST_MPL_CFG_NO_PREPROCESSED_HEADERS")
+  add_library(nr_urdf_parser STATIC "${NR_FOCAL_PREFIX}/model.cpp" "${NR_FOCAL_PREFIX}/utils.cpp")
+  set_target_properties(nr_urdf_parser PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_STANDARD 17)
+  target_link_libraries(nr_urdf_parser PUBLIC pinocchio::pinocchio_headers
+      "${NR_FOCAL_PREFIX}/lib/liburdfdom_model.so")
+  add_library(pinocchio::pinocchio_parsers ALIAS nr_urdf_parser)
+  find_library(NR_ZEROMQ_LIBRARY NAMES zmq PATHS /usr/lib/x86_64-linux-gnu NO_DEFAULT_PATH REQUIRED)
+  find_path(NR_ZEROMQ_INCLUDE_DIR NAMES zmq.h PATHS /usr/include NO_DEFAULT_PATH REQUIRED)
+  set(NR_CPPZMQ_INCLUDE_DIR "${NR_FOCAL_PREFIX}/include")
 else()
   find_package(pinocchio CONFIG REQUIRED)
   find_library(NR_ZEROMQ_LIBRARY NAMES libzmq-mt-4_3_5 libzmq zmq REQUIRED)
@@ -132,12 +151,11 @@ target_link_libraries(neuronbridge_dependencies INTERFACE
     Threads::Threads
     NeuronBridge::ZeroMQ)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  # The planar-arm implementation only uses Pinocchio's templated rigid-body
-  # algorithms.  Instantiate them in NeuronBridge instead of linking the
-  # umbrella target, which also pulls parsers, collision engines and their C++
-  # runtimes into every Linux wheel.
+  # ROKAEArm calls the compiled URDF parser. Keep the existing template
+  # instantiations for the other arms independent of parser compile options.
   target_link_libraries(neuronbridge_dependencies INTERFACE
       pinocchio::pinocchio_headers
+      "$<LINK_ONLY:pinocchio::pinocchio_parsers>"
       ${CMAKE_DL_LIBS})
   target_link_options(neuronbridge_dependencies INTERFACE
       "-Wl,--as-needed")

@@ -181,6 +181,13 @@ if(NR_BUILD_TESTS)
         "PATH=path_list_prepend:${CUDAToolkit_BIN_DIR}")
   endif()
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NR_USING_BUNDLED_DEPENDENCIES)
+    if(IS_DIRECTORY "${NR_DEPENDENCY_ROOT}/conda-meta")
+      add_test(NAME neuronbridge_linux_runtime_origin
+          COMMAND "${CMAKE_COMMAND}" -E env --unset=LD_LIBRARY_PATH
+                  "${Python3_EXECUTABLE}" -I
+                  "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_linux_runtime_origin.py"
+                  "${CMAKE_BINARY_DIR}/python/$<CONFIG>" "${NR_DEPENDENCY_ROOT}")
+    endif()
     set_property(TEST ${_nr_python_tests} APPEND PROPERTY
         ENVIRONMENT_MODIFICATION
         "LD_LIBRARY_PATH=path_list_prepend:${NR_PINOCCHIO_PREFIX}/lib;LD_LIBRARY_PATH=path_list_prepend:${NR_ZEROMQ_PREFIX}/lib")

@@ -1,0 +1,12 @@
+# Used before project() and by CMake compiler probes.
+set(_nr_prefix "$ENV{NR_DEPENDENCY_ROOT}")
+if(NOT IS_DIRECTORY "${_nr_prefix}/conda-meta")
+  message(FATAL_ERROR "Export NR_DEPENDENCY_ROOT pointing to the Linux Conda toolchain")
+endif()
+set(NR_DEPENDENCY_ROOT "${_nr_prefix}" CACHE PATH "Linux build prefix")
+set(NR_DEPENDENCY_MODE BUNDLED CACHE STRING "Dependency mode")
+set(CMAKE_CXX_COMPILER "${_nr_prefix}/bin/x86_64-conda-linux-gnu-c++")
+set(CMAKE_CUDA_COMPILER "${_nr_prefix}/bin/nvcc")
+set(CMAKE_CUDA_HOST_COMPILER "${CMAKE_CXX_COMPILER}")
+set(Python3_EXECUTABLE "${_nr_prefix}/bin/python3.12" CACHE FILEPATH "Build Python")
+list(PREPEND CMAKE_PREFIX_PATH "${_nr_prefix}")

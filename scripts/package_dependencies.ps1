@@ -182,8 +182,13 @@ $manifest = [ordered]@{
     )
     status = "compatibility_bundle_validated"
 }
-$manifest | ConvertTo-Json -Depth 8 |
-    Set-Content -LiteralPath (Join-Path $root "dependencies\manifest.json") -Encoding utf8
+$manifestPath = Join-Path $root "dependencies\manifest.json"
+if (Test-Path -LiteralPath $manifestPath) {
+    $manifest.bundles += @((Read-DependencyManifest).bundles |
+        Where-Object { $_.platform_key -ne $platformKey })
+}
+[IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 8),
+    [Text.UTF8Encoding]::new($false))
 
 Write-Host "Dependency bundle created" -ForegroundColor Green
 Write-Host "  Archive : $archivePath"

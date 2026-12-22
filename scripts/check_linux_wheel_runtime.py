@@ -60,18 +60,15 @@ def inspect_wheel(path: Path, allow_missing_driver: bool) -> dict:
 
             missing: list[str] = []
             if extension:
-                library_dirs = sorted({str(file.parent) for file in native_files})
                 env = os.environ.copy()
-                existing = env.get("LD_LIBRARY_PATH", "")
-                env["LD_LIBRARY_PATH"] = ":".join(
-                    library_dirs + ([existing] if existing else [])
-                )
+                env.pop("LD_LIBRARY_PATH", None)
+                env.pop("LD_PRELOAD", None)
                 result = _run(["ldd", str(extension[0])], env=env)
                 if result.returncode != 0:
                     failures.append(f"ldd failed: {result.stderr.strip()}")
                 missing = [
-                    line.strip() for line in result.stdout.splitlines()
-                    if "=> not found" in line
+                    line.strip() for line in (result.stdout + "\n" + result.stderr).splitlines()
+                    if "not found" in line
                 ]
                 if allow_missing_driver:
                     missing = [line for line in missing if not line.startswith("libcuda.so")]

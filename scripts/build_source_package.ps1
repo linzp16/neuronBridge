@@ -30,7 +30,8 @@ try {
     New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
 
     $files = @(git -c core.quotePath=false ls-files) | Where-Object {
-        $IncludeDependencyBundle -or -not $_.StartsWith("dependencies/bundles/")
+        (-not $_.StartsWith("dependencies/bundles/")) -or
+            ($IncludeDependencyBundle -and $_.StartsWith("dependencies/bundles/windows-x64-msvc/"))
     }
     foreach ($relative in $files) {
         $source = Join-Path $root $relative
