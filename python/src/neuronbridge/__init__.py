@@ -105,7 +105,7 @@ __all__ = [
     "unpack_input_conv_frame_request",
 ]
 
-__version__ = "0.1.0a3"
+__version__ = "0.1.0a4"
 
 
 def backend_info() -> dict:
