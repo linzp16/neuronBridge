@@ -80,7 +80,8 @@ class Motion64 {
         float* d_stimBuf;
         float* d_scalingStimBuf;
         float* d_v1GausBuf;
-        float* d_v1GausBuf2;
+        float* volumeScratch_;
+        float* blurScratch_;
         float* d_diffV1GausBuf;
         float* diffV1GausBufT;
         unsigned char* d_stim;

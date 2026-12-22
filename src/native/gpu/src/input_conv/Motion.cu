@@ -832,6 +832,17 @@ void MOTION_CLASS_NAME::initME() {
 	const std::size_t populationElements = pixelCount * static_cast<std::size_t>(nrScales);
 
 
+	// All temporal stages use the same stream and exchange equal-sized buffers.
+	static_assert(nrT == v1GaussFiltSize, "shared volume workspace requires equal depths");
+	if (cudaMalloc(&volumeScratch_, temporalVolumeElements * sizeof(float)) != cudaSuccess) {
+		cudaStreamDestroy(stream_);
+		throw std::runtime_error("Cannot allocate InputConv volume workspace");
+	}
+	if (cudaMalloc(&blurScratch_, responseElements * sizeof(float)) != cudaSuccess) {
+		cudaFree(volumeScratch_);
+		cudaStreamDestroy(stream_);
+		throw std::runtime_error("Cannot allocate InputConv blur workspace");
+	}
 	cudaMalloc(reinterpret_cast<void**>(&d_resp_), responseElements * sizeof(float));
 
 
@@ -898,6 +909,8 @@ void MOTION_CLASS_NAME::initME() {
 MOTION_CLASS_NAME::~MOTION_CLASS_NAME() {
     cudaStreamSynchronize(stream_);
     cudaStreamDestroy(stream_);
+	cudaFree(volumeScratch_);
+	cudaFree(blurScratch_);
 	cudaFree(d_stimBuf);
 	cudaFree(diffV1GausBufT);
 	cudaFree(d_stim);
@@ -1045,23 +1058,13 @@ void MOTION_CLASS_NAME::resetResponseBuffers() {
 void MOTION_CLASS_NAME::calcV1linear() {
 	const std::size_t pixelCount = static_cast<std::size_t>(nrX * nrY);
 
-	const std::size_t fullTemporalElements = pixelCount * nrT;
-
 	const std::size_t V1TemporalElements = pixelCount * v1GaussFiltSize;
 
 	for (int scaleIndex = 0; scaleIndex < nrScales; ++scaleIndex) {
 		if (scaleIndex > 0) {
-			float* smoothedStimulus = nullptr;
-
-			cudaMalloc(reinterpret_cast<void**>(&smoothedStimulus), fullTemporalElements * sizeof(float));
-
 			const dim3 fullSizes(nrX, nrY, nrT);
-
-			conv3D(d_scalingStimBuf, smoothedStimulus, fullSizes, scalingFilt, scalingFiltSize);
-
-            cudaFree(d_scalingStimBuf);
-
-			d_scalingStimBuf = smoothedStimulus;
+			conv3D(d_scalingStimBuf, volumeScratch_, fullSizes, scalingFilt, scalingFiltSize);
+			std::swap(d_scalingStimBuf, volumeScratch_);
 		}
 
 		const int temporalStart = (nrT - v1GaussFiltSize) / 2;
@@ -1070,15 +1073,9 @@ void MOTION_CLASS_NAME::calcV1linear() {
 
 		cudaMemcpyAsync(d_v1GausBuf, d_scalingStimBuf + temporalStartOffset, V1TemporalElements * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
 
-		float* smoothedV1 = nullptr;
-
-		cudaMalloc(reinterpret_cast<void**>(&smoothedV1), V1TemporalElements * sizeof(float));
 		const dim3 v1Sizes(nrX, nrY, v1GaussFiltSize);
-
-		conv3D(d_v1GausBuf, smoothedV1, v1Sizes, v1Gaus, v1GaussFiltSize);
-        cudaFree(d_v1GausBuf);
-
-		d_v1GausBuf = smoothedV1;
+		conv3D(d_v1GausBuf, volumeScratch_, v1Sizes, v1Gaus, v1GaussFiltSize);
+		std::swap(d_v1GausBuf, volumeScratch_);
 
 		for (int orderT = 0; orderT <= 3; ++orderT) {
 			cudaMemcpyAsync(diffV1GausBufT, d_v1GausBuf, V1TemporalElements * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
@@ -1140,15 +1137,10 @@ void MOTION_CLASS_NAME::calcV1blur() {
 
 	const std::size_t responseElements = nrX * nrY * nrFilters * nrScales;
 
-	float* tmp = nullptr;
-
-	cudaMalloc(reinterpret_cast<void**>(&tmp), responseElements * sizeof(float));
 
 	const dim3 sizes(nrX, nrY, nrFilters * nrScales);
 
-	conv2D(d_resp_, tmp, sizes, complexV1Filt, complexV1FiltSize);
-
-	cudaFree(tmp);
+	conv2D(d_resp_, blurScratch_, sizes, complexV1Filt, complexV1FiltSize);
 
 	if (scaleV1Blur_ != 1.0) {
 		dev_scale << <
@@ -1193,15 +1185,10 @@ void MOTION_CLASS_NAME::calcV1normalize() {
 
 	}
 
-	float* tmp = nullptr;
-
-	cudaMalloc(reinterpret_cast<void**>(&tmp), populationElements * sizeof(float));
 
 	const dim3 populationSizes(nrX, nrY, nrScales);
 
-	conv2D(d_pop, tmp, populationSizes, normV1filt, normV1filtSize);
-
-	cudaFree(tmp);
+	conv2D(d_pop, blurScratch_, populationSizes, normV1filt, normV1filtSize);
 
 	const double normScale = scaleV1NormStrength_ * scaleV1NormPopK_;
 	if (normScale != 1.0) {
@@ -1330,11 +1317,6 @@ float* MOTION_CLASS_NAME::diff(float* idata, dim3 sizes, int order, int dim) {
 	const unsigned int sizeY = sizes.y;
 	const unsigned int sizeZ = sizes.z;
 
-	const std::size_t elementCount =
-		static_cast<std::size_t>(sizeX)
-		* static_cast<std::size_t>(sizeY)
-		* static_cast<std::size_t>(sizeZ);
-
 	float* filter = nullptr;
 	int filterLength = 0;
 
@@ -1355,9 +1337,7 @@ float* MOTION_CLASS_NAME::diff(float* idata, dim3 sizes, int order, int dim) {
 		break;
 	}
 
-	float* odata = nullptr;
-
-	cudaMalloc(reinterpret_cast<void**>(&odata), elementCount * sizeof(float));
+	float* odata = volumeScratch_;
 
 	if (dim == 0) {
 
@@ -1393,7 +1373,7 @@ float* MOTION_CLASS_NAME::diff(float* idata, dim3 sizes, int order, int dim) {
 
 	}
 
-	cudaFree(idata);
+	volumeScratch_ = idata;
 
 	return odata;
 
