@@ -7,9 +7,10 @@
 
 namespace npgr {
 
-__device__ inline unsigned char UpdateIzhikevichExponentialDecayDeviceEntry(
-    DenseNeuronDeviceFieldTable fields,
-    const int* field_ids,
+template<class Fields, class Slots>
+__device__ __forceinline__ unsigned char UpdateIzhikevichExponentialDecayFields(
+    const Fields& fields,
+    Slots field_ids,
     int index,
     int,
     DensePendingChannelDeviceView pending,
@@ -65,6 +66,13 @@ __device__ inline unsigned char UpdateIzhikevichExponentialDecayDeviceEntry(
     ginh[index] = next_ginh;
     nmda_g[index] = next_gnmda;
     return did_fire;
+}
+
+__device__ inline unsigned char UpdateIzhikevichExponentialDecayDeviceEntry(
+    DenseNeuronDeviceFieldTable fields, const int* field_ids, int index, int step,
+    DensePendingChannelDeviceView pending, float dt_ms, int* fired_field_id) {
+    return UpdateIzhikevichExponentialDecayFields(
+        fields, field_ids, index, step, pending, dt_ms, fired_field_id);
 }
 
 }  // namespace npgr

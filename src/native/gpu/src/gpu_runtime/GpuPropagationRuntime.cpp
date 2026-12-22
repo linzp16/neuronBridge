@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <sstream>
 
 #if NPGR_ENABLE_CUDA
@@ -11,6 +13,13 @@
 #endif
 
 namespace npgr {
+
+int GpuPropagationRuntime::HistoryBlockSize() const {
+    const char* value = std::getenv("NEURONBRIDGE_MARK_THREADS");
+    if (value && std::strcmp(value, "64") == 0) return 64;
+    if (value && std::strcmp(value, "256") == 0) return 256;
+    return 128;
+}
 
 GpuPropagationRuntime::GpuPropagationRuntime()
     : initialized_(false),
@@ -21,7 +30,7 @@ GpuPropagationRuntime::GpuPropagationRuntime()
       device_ready_(false),
       device_sm_count_(1),
       linear_scan_max_blocks_(1),
-      history_scan_max_blocks_(1),
+      history_threads_(128),
       launch_clear_iset_(),
       launch_drain_iset_(),
       launch_learning_synapse_(),
@@ -133,29 +142,34 @@ bool GpuPropagationRuntime::Initialize(const GpuPropagationLayout& layout, const
             static_cast<std::size_t>(pending_channel_stride_),
         0.0f);
     learning_.syn_pending_dwt.assign(synapse_count_, 0.0f);
-    // build the post synapse structure
+    // One Iset bit per incoming CSR position. Keep original ID order within
+    // each row so walking set bits preserves floating-point accumulation order.
     post_synapse_start_.assign(static_cast<std::size_t>(neuron_count_), 0);
     post_synapse_count_.assign(static_cast<std::size_t>(neuron_count_), 0);
     post_synapse_ids_.clear();
     // generate the mapping from post neurons to their incoming synapses
     if (neuron_count_ > 0 && synapse_count_ > 0) {
-        std::vector<std::vector<int> > incoming(static_cast<std::size_t>(neuron_count_));
-        for (int synapse_id = 0; synapse_id < synapse_count_; ++synapse_id) {
-            const int post_neuron = layout.synapses.post_neuron[static_cast<std::size_t>(synapse_id)];
-            if (post_neuron >= 0 && post_neuron < neuron_count_) {
-                incoming[static_cast<std::size_t>(post_neuron)].push_back(synapse_id);
+        const auto& posts = layout.synapses.post_neuron;
+        if (posts.size() != static_cast<std::size_t>(synapse_count_)) {
+            if (reason) *reason = "dense post neuron count does not match synapse count";
+            return false;
+        }
+        for (int post : posts) {
+            if (post < 0 || post >= neuron_count_) {
+                if (reason) *reason = "dense synapse post neuron out of range";
+                return false;
             }
+            ++post_synapse_count_[post];
         }
         int running_start = 0;
-        // generate the CSR term
-        for (int neuron_id = 0; neuron_id < neuron_count_; ++neuron_id) {
-            post_synapse_start_[static_cast<std::size_t>(neuron_id)] = running_start;
-            post_synapse_count_[static_cast<std::size_t>(neuron_id)] =
-                static_cast<int>(incoming[static_cast<std::size_t>(neuron_id)].size());
-            post_synapse_ids_.insert(post_synapse_ids_.end(),
-                                     incoming[static_cast<std::size_t>(neuron_id)].begin(),
-                                     incoming[static_cast<std::size_t>(neuron_id)].end());
-            running_start += post_synapse_count_[static_cast<std::size_t>(neuron_id)];
+        for (int post = 0; post < neuron_count_; ++post) {
+            post_synapse_start_[post] = running_start;
+            running_start += post_synapse_count_[post];
+        }
+        auto cursor = post_synapse_start_;
+        post_synapse_ids_.resize(synapse_count_);
+        for (int id = 0; id < synapse_count_; ++id) {
+            post_synapse_ids_[cursor[posts[id]]++] = id;
         }
     }
     current_time_step_ = 0;
@@ -197,6 +211,14 @@ void GpuPropagationRuntime::BuildLearningFeatureFlags(const GpuPropagationLayout
     }
     has_dense_learning_ =
         has_dense_pre_learning_ || has_dense_post_learning_ || has_dense_trigger_learning_;
+}
+
+std::size_t GpuPropagationRuntime::SynapseWordCount() const {
+    return (static_cast<std::size_t>(synapse_count_) + 31u) / 32u;
+}
+
+std::size_t GpuPropagationRuntime::PropagationWordCount() const {
+    return SynapseWordCount() + (static_cast<std::size_t>(neuron_count_) + 31u) / 32u + 1u;
 }
 
 bool GpuPropagationRuntime::IsInitialized() const {

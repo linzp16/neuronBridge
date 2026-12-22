@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <unordered_map>
 
 namespace npgr {
@@ -66,6 +67,7 @@ DenseSubnetworkRuntimeGpu::DenseSubnetworkRuntimeGpu()
       device_interface_source_count_(0) {}
 
 DenseSubnetworkRuntimeGpu::~DenseSubnetworkRuntimeGpu() {
+    graph_.Reset();
     this->FreeInterfaceStateVectors();
 }
 
@@ -75,6 +77,7 @@ bool DenseSubnetworkRuntimeGpu::Initialize(const sim_support::DenseSubnetworkBui
     if (!spec.IsValid(reason)) {
         return false;
     }
+    graph_.Reset();
     // set the config
     config_ = config;
     // set the subnetwork name
@@ -84,7 +87,7 @@ bool DenseSubnetworkRuntimeGpu::Initialize(const sim_support::DenseSubnetworkBui
     // clear the debug monitor spike buffer(unused now)
     emitted_output_spikes_.clear();
     // clear the debug current spikes
-    current_step_firing_ids_.clear();
+    step_has_full_firings_ = false;
     // clear the current step's output firing table
     current_step_output_firing_ids_.clear();
     current_time_step_ = 0;
@@ -155,6 +158,7 @@ bool DenseSubnetworkRuntimeGpu::IsInitialized() const {
 }
 
 bool DenseSubnetworkRuntimeGpu::ResetState(std::string* reason) {
+    graph_.Reset();
     if (!initialized_) {
         if (reason != nullptr) {
             *reason = "dense subnetwork runtime is not initialized";
@@ -162,7 +166,7 @@ bool DenseSubnetworkRuntimeGpu::ResetState(std::string* reason) {
         return false;
     }
     emitted_output_spikes_.clear();
-    current_step_firing_ids_.clear();
+    step_has_full_firings_ = false;
     current_step_output_firing_ids_.clear();
     current_time_step_ = 0;
     prepared_interface_time_step_ = -1;
@@ -216,6 +220,8 @@ void DenseSubnetworkRuntimeGpu::FreeInterfaceStateVectors() {
 }
 
 void DenseSubnetworkRuntimeGpu::ClearInterfaceConductanceVectors() {
+    interface_values_dirty_ = true;
+    has_interface_deltas_ = false;
     for (InterfaceChannelValue& value : host_interface_channel_values_) {
         value.value = 0.0f;
     }
@@ -422,15 +428,18 @@ bool DenseSubnetworkRuntimeGpu::UploadInterfaceChannelValues(std::string* reason
         }
         return false;
     }
-    if (interface_state_count_ > 0) {
+    if (interface_state_count_ > 0 && interface_values_dirty_) {
+        if (!graph_.Synchronize(reason)) return false;
         this->RebuildCurrentInterfaceSlotsFromConnections();
         // Upload host-owned interface records produced by main-network
         // boundary spike/current delivery.
         if (!propagation_runtime_.UploadInterfaceChannelValues(host_interface_channel_values_, reason)) {
             return false;
         }
+        interface_values_dirty_ = false;
     }
     if (device_interface_source_ != nullptr && device_interface_source_count_ > 0) {
+        if (!graph_.Synchronize(reason)) return false;
         // Device-to-device records, such as InputConv -> dense current binding,
         // are independent of synthetic main->dense interface slots.
         if (!propagation_runtime_.UploadInterfaceChannelValuesDevice(
@@ -446,13 +455,14 @@ bool DenseSubnetworkRuntimeGpu::UploadInterfaceChannelValues(std::string* reason
 bool DenseSubnetworkRuntimeGpu::RunUnifiedNeuronUpdate(std::string* reason) {
     const DeviceCommonBuffersView common = propagation_runtime_.GetDeviceCommonBuffersView();
     current_step_output_firing_ids_.clear();
-    current_step_firing_ids_.clear();
+    // Only visible outputs are needed immediately for cross-network delivery.
     if (!unified_neuron_runtime_.Step(common,
                                       current_time_step_,
                                       &current_step_output_firing_ids_,
-                                      &current_step_firing_ids_,
-                                      full_firing_export_enabled_,
-                                      reason)) {
+                                      nullptr,
+                                      false,
+                                      reason,
+                                      propagation_runtime_.launch_)) {
         return false;
     }
     if (!propagation_runtime_.ApplyPostLearningFromDeviceFirings(
@@ -460,11 +470,13 @@ bool DenseSubnetworkRuntimeGpu::RunUnifiedNeuronUpdate(std::string* reason) {
             reason)) {
         return false;
     }
-    return propagation_runtime_.CommitCurrentDeviceFiringsFromExternal(
+    const bool committed = propagation_runtime_.CommitCurrentDeviceFiringsFromExternal(
         current_time_step_,
         unified_neuron_runtime_.device_full_firing_ids(),
         unified_neuron_runtime_.device_full_firing_count(),
         reason);
+    step_has_full_firings_ = committed && full_firing_export_enabled_;
+    return committed;
 }
 
 bool DenseSubnetworkRuntimeGpu::BeginStep(int time_step, std::string* reason) {
@@ -476,7 +488,7 @@ bool DenseSubnetworkRuntimeGpu::BeginStep(int time_step, std::string* reason) {
     }
     current_time_step_ = time_step;
     emitted_output_spikes_.clear();
-    current_step_firing_ids_.clear();
+    step_has_full_firings_ = false;
     current_step_output_firing_ids_.clear();
     if (!firing_table_.BeginStep(time_step, reason)) {
         return false;
@@ -546,7 +558,11 @@ bool DenseSubnetworkRuntimeGpu::SetInterfaceCurrentConnection(int current_connec
     }
     // Match legacy CurrentSynapse semantics: the same current connection keeps
     // only its latest value, while multiple current connections are summed.
-    interface_current_connection_values_[static_cast<std::size_t>(current_connection_index)] = current;
+    float& previous = interface_current_connection_values_[static_cast<std::size_t>(current_connection_index)];
+    if (previous != current) {
+        previous = current;
+        interface_values_dirty_ = true;
+    }
     prepared_interface_time_step_ = -1;
     return true;
 }
@@ -579,6 +595,8 @@ bool DenseSubnetworkRuntimeGpu::AccumulateInterfaceBatchItemToHost(int interface
     channel_value.pending_channel = pending_channel;
     channel_value.value += value;
     channel_value.scale = scale;
+    has_interface_deltas_ = true;
+    interface_values_dirty_ = true;
     return true;
 }
 
@@ -642,7 +660,37 @@ bool DenseSubnetworkRuntimeGpu::RunStep(std::string* reason) {
     if (!this->UploadInterfaceChannelValues(reason)) {
         return false;
     }
-    // add the interface increaments to the device
+    bool used = false;
+    if (!propagation_runtime_.has_dense_learning_ && !unified_neuron_runtime_.has_output_neurons_ &&
+        !device_interface_source_) {
+        if (!graph_.Run(*this, current_time_step_, used, reason)) {
+            return false;
+        }
+    } else {
+        graph_.Reset();
+    }
+    if (!used && !SubmitGpuStep(reason)) {
+        return false;
+    }
+    if (used) {
+        // Capture records device operations, not their host-side bookkeeping.
+        propagation_runtime_.pending_host_view_dirty_ = true;
+        propagation_runtime_.ClearLearning();
+        propagation_runtime_.profiling_.slice_propagation_ms = 0.0;
+        unified_neuron_runtime_.host_state_dirty_ = true;
+        step_has_full_firings_ = full_firing_export_enabled_;
+    }
+    emitted_output_spikes_.clear();
+    if (prepared_interface_time_step_ == current_time_step_) {
+        prepared_interface_time_step_ = -1;
+    }
+    if (has_interface_deltas_) {
+        this->ClearInterfaceConductanceVectors();
+    }
+    return true;
+}
+
+bool DenseSubnetworkRuntimeGpu::SubmitGpuStep(std::string* reason) {
     if (!propagation_runtime_.ApplyInterfaceStateVectors(reason)) {
         return false;
     }
@@ -654,11 +702,6 @@ bool DenseSubnetworkRuntimeGpu::RunStep(std::string* reason) {
     if (!this->RunUnifiedNeuronUpdate(reason)) {
         return false;
     }
-    emitted_output_spikes_.clear();
-    if (prepared_interface_time_step_ == current_time_step_) {
-        prepared_interface_time_step_ = -1;
-    }
-    this->ClearInterfaceConductanceVectors();
     return true;
 }
 
@@ -667,6 +710,7 @@ const RuntimeConfig& DenseSubnetworkRuntimeGpu::config() const {
 }
 
 const GpuPropagationRuntime& DenseSubnetworkRuntimeGpu::propagation_runtime() const {
+    if (!graph_.Synchronize(nullptr)) throw std::runtime_error("dense GPU completion failed");
     return propagation_runtime_;
 }
 
@@ -709,7 +753,9 @@ DenseSubnetworkDebugSnapshot DenseSubnetworkRuntimeGpu::BuildDebugSnapshot(std::
     snapshot.gpu_backend_ready = propagation_runtime_.IsDeviceReady();
     snapshot.carlsim_like_gpu_active = propagation_runtime_.IsCarlsimLikeGpuPathActive();
     snapshot.visible_output_firing_ids = current_step_output_firing_ids_;
-    snapshot.full_firing_ids = current_step_firing_ids_;
+    if (step_has_full_firings_ && !unified_neuron_runtime_.DownloadFullFirings(snapshot.full_firing_ids, reason)) {
+        return DenseSubnetworkDebugSnapshot{};
+    }
     snapshot.pending_channels = propagation_runtime_.pending().pending_channels;
     snapshot.synaptic_weights = debug_synaptic_weights_;
     snapshot.synaptic_learning_pending_dwt = propagation_runtime_.learning().syn_pending_dwt;
@@ -745,6 +791,7 @@ bool DenseSubnetworkRuntimeGpu::ExportMonitorState(bool record_state,
         return false;
     }
 
+    if (!graph_.Synchronize(reason)) return false;
     // Keep monitor capture narrow: each device-to-host transfer is guarded by
     // the caller's DebugMonitorConfig instead of building the full debug view.
     DenseSubnetworkMonitorState result;
@@ -754,8 +801,9 @@ bool DenseSubnetworkRuntimeGpu::ExportMonitorState(bool record_state,
             return false;
         }
     }
-    if (record_spikes) {
-        result.current_firing_ids = current_step_firing_ids_;
+    if (record_spikes && step_has_full_firings_ &&
+        !unified_neuron_runtime_.DownloadFullFirings(result.current_firing_ids, reason)) {
+        return false;
     }
     if (record_pending_channels) {
         if (!propagation_runtime_.DownloadPendingChannels(&result.pending_channels,
@@ -777,6 +825,7 @@ bool DenseSubnetworkRuntimeGpu::ExportMonitorState(bool record_state,
 
 bool DenseSubnetworkRuntimeGpu::DownloadSynapticWeights(std::vector<float>* weights,
                                                         std::string* reason) const {
+    if (!graph_.Synchronize(reason)) return false;
     if (!propagation_runtime_.DownloadSynapticWeights(weights, reason)) {
         return false;
     }
@@ -786,6 +835,7 @@ bool DenseSubnetworkRuntimeGpu::DownloadSynapticWeights(std::vector<float>* weig
 
 bool DenseSubnetworkRuntimeGpu::UploadSynapticWeights(const std::vector<float>& weights,
                                                       std::string* reason) {
+    if (!graph_.Synchronize(reason)) return false;
     if (!propagation_runtime_.UploadSynapticWeights(weights, reason)) {
         return false;
     }
@@ -796,12 +846,13 @@ bool DenseSubnetworkRuntimeGpu::UploadSynapticWeights(const std::vector<float>& 
 bool DenseSubnetworkRuntimeGpu::GetSynapseWeight(int synapse_index,
                                                  float* weight,
                                                  std::string* reason) const {
-    return propagation_runtime_.GetSynapseWeight(synapse_index, weight, reason);
+    return graph_.Synchronize(reason) && propagation_runtime_.GetSynapseWeight(synapse_index, weight, reason);
 }
 
 bool DenseSubnetworkRuntimeGpu::SetSynapseWeight(int synapse_index,
                                                  float weight,
                                                  std::string* reason) {
+    if (!graph_.Synchronize(reason)) return false;
     if (!propagation_runtime_.SetSynapseWeight(synapse_index, weight, reason)) {
         return false;
     }
@@ -821,6 +872,7 @@ bool DenseSubnetworkRuntimeGpu::IsGpuBackendReady() const {
 }
 
 bool DenseSubnetworkRuntimeGpu::RefreshHostDebugViews(std::string* reason) const {
+    if (!graph_.Synchronize(reason)) return false;
     if (!unified_neuron_runtime_.SyncHostStateFromDevice(reason)) {
         return false;
     }

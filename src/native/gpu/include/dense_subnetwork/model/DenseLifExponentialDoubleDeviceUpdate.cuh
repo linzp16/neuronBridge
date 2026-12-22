@@ -7,9 +7,10 @@
 
 namespace npgr {
 
-__device__ inline unsigned char UpdateLifExponentialDoubleDeviceEntry(
-    DenseNeuronDeviceFieldTable fields,
-    const int* field_ids,
+template<class Fields, class Slots>
+__device__ __forceinline__ unsigned char UpdateLifExponentialDoubleFields(
+    const Fields& fields,
+    Slots field_ids,
     int index,
     int,
     DensePendingChannelDeviceView pending,
@@ -60,6 +61,13 @@ __device__ inline unsigned char UpdateLifExponentialDoubleDeviceEntry(
     gexc[index] = next_gexc;
     ginh[index] = next_ginh;
     return did_fire;
+}
+
+__device__ inline unsigned char UpdateLifExponentialDoubleDeviceEntry(
+    DenseNeuronDeviceFieldTable fields, const int* field_ids, int index, int step,
+    DensePendingChannelDeviceView pending, float dt_ms, int* fired_field_id) {
+    return UpdateLifExponentialDoubleFields(
+        fields, field_ids, index, step, pending, dt_ms, fired_field_id);
 }
 
 }  // namespace npgr

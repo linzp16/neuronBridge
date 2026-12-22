@@ -6,6 +6,7 @@
 #include "dense_subnetwork/model/IDenseNeuronModel.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace npgr {
 
@@ -93,6 +94,7 @@ bool DenseUnifiedNeuronRuntime::Initialize(const std::vector<DenseNeuronModelSpe
     model_id_by_neuron_.assign(static_cast<std::size_t>(neuron_count_), -1);
     active_mask_.assign(static_cast<std::size_t>(neuron_count_), 0);
     output_neuron_mask_.assign(static_cast<std::size_t>(neuron_count_), 0);
+    has_output_neurons_ = false;
     // fill the model_id_by_neuron_ and active_mask_
     // scan all the specs of the models
     for (std::size_t spec_index = 0; spec_index < specs.size(); ++spec_index) {
@@ -134,6 +136,18 @@ bool DenseUnifiedNeuronRuntime::Initialize(const std::vector<DenseNeuronModelSpe
     if (!BuildDenseModelFieldIndexTable(specs, host_fields, neuron_count_, &model_field_indices_, reason)) {
         initialized_ = false;
         return false;
+    }
+    // Different parameter groups may share an update function, but not field IDs.
+    const auto& spans = model_field_indices_.spans;
+    update_factory_id_ = DenseNeuronModelFactory::kUnknownModelId;
+    if (!spans.empty() && std::all_of(spans.begin(), spans.end(), [&](const auto& span) {
+            return span.factory_model_id == spans.front().factory_model_id;
+        })) {
+        update_factory_id_ = spans.front().factory_model_id;
+    }
+    const char* specialize = std::getenv("NEURONBRIDGE_UPDATE_SPECIALIZE");
+    if (specialize && std::string(specialize) == "0") {
+        update_factory_id_ = DenseNeuronModelFactory::kUnknownModelId;
     }
     host_field_spans_ = host_fields.fields;
     float_pool_size_ = host_fields.float_pool.size();
@@ -221,6 +235,38 @@ bool DenseUnifiedNeuronRuntime::BuildDebugSnapshots(std::vector<DenseNeuronDebug
             }
         }
         out->push_back(snapshot);
+    }
+    return true;
+}
+
+bool DenseUnifiedNeuronRuntime::BindUpdateFields() {
+    bound_fields_ = {};
+    const auto& spans = model_field_indices_.spans;
+    const char* enabled = std::getenv("NEURONBRIDGE_UPDATE_PREBIND");
+    if (spans.size() != 1 || (enabled && std::string(enabled) == "0")) return false;
+    using Factory = DenseNeuronModelFactory;
+    if (update_factory_id_ != Factory::kLifExponentialDoubleModelId &&
+        update_factory_id_ != Factory::kLifVoltageJumpModelId &&
+        update_factory_id_ != Factory::kIzhikevichExponentialDecayModelId) return false;
+
+    const auto& span = spans.front();
+    if (span.field_index_count > DenseBoundFields::capacity) return false;
+    // Field-index construction has already validated the IDs and model slots.
+    for (int slot = 0; slot < span.field_index_count; ++slot) {
+        const int id = model_field_indices_.field_indices[span.field_index_offset + slot];
+        const auto& field = host_field_spans_[id];
+        switch (field.storage) {
+            case DenseFieldStorage::Float32:
+                bound_fields_.slots[slot] = d_float_field_pool_ + field.offset;
+                break;
+            case DenseFieldStorage::Int32:
+                bound_fields_.slots[slot] = d_int_field_pool_ + field.offset;
+                break;
+            case DenseFieldStorage::UInt8:
+                bound_fields_.slots[slot] = d_byte_field_pool_ + field.offset;
+                break;
+            default: return false;
+        }
     }
     return true;
 }

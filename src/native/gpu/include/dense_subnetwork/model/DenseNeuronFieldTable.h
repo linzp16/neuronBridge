@@ -37,6 +37,12 @@ struct DenseDeviceFieldSpan {
     int count = 0;
 };
 
+// Single-span launch argument. Pointers borrow the existing field pools.
+struct DenseBoundFields {
+    static constexpr int capacity = 20;
+    void* slots[capacity]{};
+};
+
 // Device-side view uploaded from DenseNeuronHostFieldTable.
 struct DenseNeuronDeviceFieldTable {
     DenseDeviceFieldSpan* field_spans = nullptr;

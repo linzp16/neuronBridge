@@ -182,6 +182,7 @@ if(NR_ENABLE_CUDA)
       "${NR_GPU_ROOT}/src/dense_subnetwork/DenseSubnetworkRuntimeGpu.cpp"
       "${NR_GPU_ROOT}/src/gpu_runtime/GpuPropagationLayout.cpp"
       "${NR_GPU_ROOT}/src/gpu_runtime/GpuPropagationRuntime.cpp"
+      "${NR_GPU_ROOT}/src/gpu_runtime/DenseCudaGraphExecutor.cu"
       "${NR_GPU_ROOT}/src/gpu_runtime/GpuPropagationRuntime.cu"
       "${NR_GPU_ROOT}/src/input_conv/InputConvV1CudaHelpers.cu"
       "${NR_GPU_ROOT}/src/input_conv/Motion.cu"

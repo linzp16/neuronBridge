@@ -167,6 +167,13 @@ if(NR_BUILD_TESTS)
       neuronbridge_python_catalog
       neuronbridge_python_native_smoke
       neuronbridge_python_nbnet)
+  if(NR_ENABLE_CUDA)
+    add_test(NAME neuronbridge_python_dense_gpu
+        COMMAND "${Python3_EXECUTABLE}" -m pytest -q
+                --basetemp "${CMAKE_BINARY_DIR}/pytest-dense-$<CONFIG>"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dense_gpu.py")
+    list(APPEND _nr_python_tests neuronbridge_python_dense_gpu)
+  endif()
   set_tests_properties(${_nr_python_tests} PROPERTIES
       ENVIRONMENT_MODIFICATION
       "PYTHONPATH=path_list_prepend:${CMAKE_BINARY_DIR}/python/$<CONFIG>")

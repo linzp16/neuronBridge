@@ -1,12 +1,14 @@
 #include "dense_subnetwork/DenseUnifiedNeuronRuntime.h"
 #include "dense_subnetwork/model/DenseNeuronDeviceUpdate.cuh"
-#include "gpu_runtime/GpuLaunchConfig.h"
 #include "gpu_runtime/GpuPropagationLayout.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <type_traits>
 #include <sstream>
 #include <vector>
 
@@ -42,12 +44,14 @@ bool CopyIfNonEmpty(void* dst,
     return CheckCudaStatus(cudaMemcpy(dst, src, bytes, kind), action, reason);
 }
 
+template<int Model, class Fields>
 __global__ void UpdateDenseUnifiedKernel(const unsigned char* active_mask,
                                          const unsigned char* output_neuron_mask,
-                                         DenseNeuronDeviceFieldTable fields,
+                                         Fields fields,
                                          DenseDeviceModelFieldIndexTable model_field_indices,
                                          float dt_ms,
                                          int current_time_step,
+                                         const int* device_time,
                                          float* pending_channels,
                                          int pending_channel_count,
                                          int pending_channel_stride,
@@ -57,6 +61,7 @@ __global__ void UpdateDenseUnifiedKernel(const unsigned char* active_mask,
                                          unsigned char* current_did_fire,
                                          int* output_firing_ids,
                                          int* output_firing_count) {
+    if (device_time) current_time_step = *device_time;
     // build the shared memory
     extern __shared__ int block_firing_ids[];
     __shared__ int block_firing_count;
@@ -83,13 +88,11 @@ __global__ void UpdateDenseUnifiedKernel(const unsigned char* active_mask,
             } else {
                 int fired_field_id = -1;
                 // get the neuron span index
-                const int span_index = model_field_indices.span_index_by_neuron[index];
+                constexpr bool bound = std::is_same_v<Fields, DenseBoundFields>;
+                const int span_index = bound ? 0 : model_field_indices.span_index_by_neuron[index];
                 if (span_index < 0 || span_index >= model_field_indices.span_count) {
                     current_did_fire[index] = 0;
                 } else {
-                    // get the neuron span field
-                    const DenseModelFieldIndexSpan span = model_field_indices.spans[span_index];
-                    const int* field_ids = model_field_indices.field_indices + span.field_index_offset;
                     // The unified kernel only provides a pending-channel view.
                     // Each model update owns the meaning and draining policy of
                     // its channels, so new models do not modify this main path.
@@ -98,18 +101,38 @@ __global__ void UpdateDenseUnifiedKernel(const unsigned char* active_mask,
                     pending_view.channel_count = pending_channel_count;
                     pending_view.channel_stride = pending_channel_stride;
                     pending_view.neuron_index = index;
-                    // update the neuron
-                    const DenseDeviceModelUpdateFn update_fn =
-                        ResolveDenseDeviceModelUpdate(span.factory_model_id);
-                    if (update_fn != nullptr) {
-                        did_fire = update_fn(
-                            fields,
-                            field_ids,
-                            index,
-                            current_time_step,
-                            pending_view,
-                            dt_ms,
-                            &fired_field_id);
+                    if constexpr (bound) {
+                        using Factory = DenseNeuronModelFactory;
+                        const DenseDirectSlots slots{};
+                        if constexpr (Model == Factory::kLifExponentialDoubleModelId) {
+                            did_fire = UpdateLifExponentialDoubleFields(
+                                fields, slots, index, current_time_step, pending_view, dt_ms, &fired_field_id);
+                        }
+                        else if constexpr (Model == Factory::kLifVoltageJumpModelId) {
+                            did_fire = UpdateLifVoltageJumpFields(
+                                fields, slots, index, current_time_step, pending_view, dt_ms, &fired_field_id);
+                        }
+                        else if constexpr (Model == Factory::kIzhikevichExponentialDecayModelId) {
+                            did_fire = UpdateIzhikevichExponentialDecayFields(
+                                fields, slots, index, current_time_step, pending_view, dt_ms, &fired_field_id);
+                        }
+                    } else {
+                        // A compile-time factory ID lets NVCC inline the registered
+                        // model entry. Mixed networks keep the original per-lane lookup.
+                        const auto span = model_field_indices.spans[span_index];
+                        const int* field_ids = model_field_indices.field_indices + span.field_index_offset;
+                        const auto update_fn = ResolveDenseDeviceModelUpdate(
+                            Model == DenseNeuronModelFactory::kUnknownModelId ? span.factory_model_id : Model);
+                        if (update_fn != nullptr) {
+                            did_fire = update_fn(
+                                fields,
+                                field_ids,
+                                index,
+                                current_time_step,
+                                pending_view,
+                                dt_ms,
+                                &fired_field_id);
+                        }
                     }
                     if (fired_field_id >= 0) {
                         // mark the fired neuron
@@ -160,8 +183,10 @@ bool DenseUnifiedNeuronRuntime::ConfigureOutputNeuronMask(const std::vector<unsi
         return false;
     }
     output_neuron_mask_.assign(static_cast<std::size_t>(neuron_count_), 0);
+    has_output_neurons_ = false;
     for (std::size_t index = 0; index < output_neuron_mask.size(); ++index) {
         output_neuron_mask_[index] = output_neuron_mask[index] != 0 ? 1 : 0;
+        has_output_neurons_ |= output_neuron_mask_[index] != 0;
     }
     // copy the output_neuron_mask to device
     if (device_ready_ && d_output_neuron_mask_ != nullptr) {
@@ -225,9 +250,15 @@ bool DenseUnifiedNeuronRuntime::AllocateDeviceBuffers(std::string* reason) {
     device_model_field_indices_.field_index_count = static_cast<int>(model_field_indices_.field_indices.size());
     device_model_field_indices_.span_index_by_neuron = d_model_field_span_by_neuron_;
     device_model_field_indices_.neuron_count = neuron_count_;
+    use_bound_fields_ = BindUpdateFields();
 
     device_firing_capacity_ = static_cast<std::size_t>(neuron_count_);
     device_output_firing_capacity_ = static_cast<std::size_t>(neuron_count_);
+    const char* requested = std::getenv("NEURONBRIDGE_UPDATE_THREADS");
+    const int threads = requested && std::strcmp(requested, "64") == 0 ? 64 :
+                        requested && std::strcmp(requested, "128") == 0 ? 128 : 256;
+    static_assert(kBlockFiringTableCapacity >= 256, "one firing slot per update thread");
+    update_launch_ = MakeLaunchConfig1D(neuron_count_, threads, kNeuronLaunchBlocksPerSm);
     device_ready_ = true;
     return true;
 }
@@ -286,7 +317,8 @@ bool DenseUnifiedNeuronRuntime::Step(const DeviceCommonBuffersView& common,
                                      std::vector<int>* output_firing_ids,
                                      std::vector<int>* full_firing_ids,
                                      bool export_full_firings_to_host,
-                                     std::string* reason) {
+                                     std::string* reason,
+                                     DenseStepLaunch launch) {
     if (output_firing_ids == nullptr) {
         if (reason != nullptr) {
             *reason = "DenseUnifiedNeuronRuntime output_firing_ids output must not be null";
@@ -303,40 +335,55 @@ bool DenseUnifiedNeuronRuntime::Step(const DeviceCommonBuffersView& common,
         }
         return false;
     }
-    const int zero = 0;
-    if (!CheckCudaStatus(cudaMemcpy(d_current_firing_count_, &zero, sizeof(int), cudaMemcpyHostToDevice),
-                         "cudaMemcpy(reset d_current_firing_count_)", reason) ||
-        !CheckCudaStatus(cudaMemcpy(d_output_firing_count_, &zero, sizeof(int), cudaMemcpyHostToDevice),
-                         "cudaMemcpy(reset d_output_firing_count_)", reason)) {
+    if (!CheckCudaStatus(cudaMemsetAsync(d_current_firing_count_, 0, sizeof(int), launch.stream),
+                         "reset current firing count", reason) ||
+        (has_output_neurons_ &&
+         !CheckCudaStatus(cudaMemsetAsync(d_output_firing_count_, 0, sizeof(int)),
+                          "reset output firing count", reason))) {
         return false;
     }
-    const LaunchConfig1D launch = MakeLaunchConfig1D(neuron_count_, 256, kNeuronLaunchBlocksPerSm);
     const std::size_t shared_bytes = sizeof(int) * kBlockFiringTableCapacity;
     // Dynamic shared memory backs the block-local full firing table used by the
     // kernel to reduce global atomic contention.
-    UpdateDenseUnifiedKernel<<<launch.blocks, launch.threads, shared_bytes>>>(
-        d_active_mask_,
-        d_output_neuron_mask_,
-        device_fields_,
-        device_model_field_indices_,
-        dt_ms_,
-        current_time_step,
-        common.d_pending_channels,
-        common.pending_channel_count,
-        common.pending_channel_stride,
-        neuron_count_,
-        d_current_firing_ids_,
-        d_current_firing_count_,
-        d_current_did_fire_,
-        d_output_firing_ids_,
-        d_output_firing_count_);
-    if (!CheckCudaStatus(cudaGetLastError(), "launch UpdateDenseUnifiedKernel", reason) ||
-        !CheckCudaStatus(cudaDeviceSynchronize(), "cudaDeviceSynchronize(UpdateDenseUnifiedKernel)", reason)) {
+    const auto launch_fields = [&](auto model, const auto& fields) {
+        UpdateDenseUnifiedKernel<decltype(model)::value>
+            <<<update_launch_.blocks, update_launch_.threads, shared_bytes, launch.stream>>>(
+                d_active_mask_, d_output_neuron_mask_, fields, device_model_field_indices_,
+                dt_ms_, current_time_step, launch.device_time, common.d_pending_channels,
+                common.pending_channel_count, common.pending_channel_stride, neuron_count_,
+                d_current_firing_ids_, d_current_firing_count_, d_current_did_fire_,
+                d_output_firing_ids_, d_output_firing_count_);
+    };
+    using Factory = DenseNeuronModelFactory;
+    const auto launch_update = [&](auto model) {
+        if constexpr (decltype(model)::value != Factory::kUnknownModelId) {
+            if (use_bound_fields_) {
+                launch_fields(model, bound_fields_);
+                return;
+            }
+        }
+        launch_fields(model, device_fields_);
+    };
+    switch (update_factory_id_) {
+        case Factory::kLifExponentialDoubleModelId:
+            launch_update(std::integral_constant<int, Factory::kLifExponentialDoubleModelId>{});
+            break;
+        case Factory::kLifVoltageJumpModelId:
+            launch_update(std::integral_constant<int, Factory::kLifVoltageJumpModelId>{});
+            break;
+        case Factory::kIzhikevichExponentialDecayModelId:
+            launch_update(std::integral_constant<int, Factory::kIzhikevichExponentialDecayModelId>{});
+            break;
+        default:
+            launch_update(std::integral_constant<int, Factory::kUnknownModelId>{});
+    }
+    if (!CheckCudaStatus(cudaGetLastError(), "launch UpdateDenseUnifiedKernel", reason)) {
         return false;
     }
 
     int output_firing_count = 0;
-    if (!CheckCudaStatus(cudaMemcpy(&output_firing_count, d_output_firing_count_, sizeof(int), cudaMemcpyDeviceToHost),
+    if (has_output_neurons_ &&
+        !CheckCudaStatus(cudaMemcpy(&output_firing_count, d_output_firing_count_, sizeof(int), cudaMemcpyDeviceToHost),
                          "cudaMemcpy(d_output_firing_count_ -> host)", reason)) {
         return false;
     }
@@ -350,25 +397,24 @@ bool DenseUnifiedNeuronRuntime::Step(const DeviceCommonBuffersView& common,
             return false;
         }
     }
-    if (export_full_firings_to_host && full_firing_ids != nullptr) {
-        int current_firing_count = 0;
-        if (!CheckCudaStatus(cudaMemcpy(&current_firing_count, d_current_firing_count_, sizeof(int), cudaMemcpyDeviceToHost),
-                             "cudaMemcpy(d_current_firing_count_ -> host)", reason)) {
-            return false;
-        }
-        full_firing_ids->resize(static_cast<std::size_t>(current_firing_count));
-        if (current_firing_count > 0) {
-            if (!CheckCudaStatus(cudaMemcpy(full_firing_ids->data(),
-                                            d_current_firing_ids_,
-                                            sizeof(int) * static_cast<std::size_t>(current_firing_count),
-                                            cudaMemcpyDeviceToHost),
-                                 "cudaMemcpy(d_current_firing_ids_ -> host)", reason)) {
-                return false;
-            }
-        }
-    }
     host_state_dirty_ = true;
-    return true;
+    return !export_full_firings_to_host || !full_firing_ids || DownloadFullFirings(*full_firing_ids, reason);
+}
+
+bool DenseUnifiedNeuronRuntime::DownloadFullFirings(std::vector<int>& ids, std::string* reason) const {
+    int count = 0;
+    if (!CheckCudaStatus(cudaMemcpy(&count, d_current_firing_count_, sizeof(int), cudaMemcpyDeviceToHost),
+                         "download firing count", reason)) {
+        return false;
+    }
+    if (count < 0 || static_cast<std::size_t>(count) > device_firing_capacity_) {
+        if (reason) *reason = "invalid dense firing count";
+        return false;
+    }
+    ids.resize(static_cast<std::size_t>(count));
+    return count == 0 || CheckCudaStatus(
+        cudaMemcpy(ids.data(), d_current_firing_ids_, sizeof(int) * ids.size(), cudaMemcpyDeviceToHost),
+        "download firing IDs", reason);
 }
 
 bool DenseUnifiedNeuronRuntime::SyncHostStateFromDevice(std::string* reason) const {
@@ -463,6 +509,8 @@ bool DenseUnifiedNeuronRuntime::ResetStateFieldsGpu(std::string* reason) {
 }
 
 void DenseUnifiedNeuronRuntime::DestroyDeviceBuffers() {
+    use_bound_fields_ = false;
+    bound_fields_ = {};
     if (d_output_firing_count_ != nullptr) { cudaFree(d_output_firing_count_); d_output_firing_count_ = nullptr; }
     if (d_output_firing_ids_ != nullptr) { cudaFree(d_output_firing_ids_); d_output_firing_ids_ = nullptr; }
     if (d_current_did_fire_ != nullptr) { cudaFree(d_current_did_fire_); d_current_did_fire_ = nullptr; }

@@ -10,6 +10,7 @@
 
 #include "dense_subnetwork/DenseNeuronDeviceViews.h"
 #include "gpu_runtime/GpuLaunchConfig.h"
+#include "gpu_runtime/DenseCudaGraphExecutor.h"
 #include "gpu_runtime/GpuPropagationLayout.h"
 
 #include <cstddef>
@@ -31,11 +32,11 @@ struct RuntimeConfig {
 struct ProfilingStats {
     // Time spent updating dense neuron state.
     double neuron_update_ms = 0.0;
-    // Time spent propagating synaptic slices.
+    // Host submission time; asynchronous CUDA work completes at the step boundary.
     double slice_propagation_ms = 0.0;
     // Time spent flushing pending input buffers into neuron state.
     double pending_flush_ms = 0.0;
-    // Time spent applying learning updates.
+    // Host submission time for learning updates, not GPU execution time.
     double learning_apply_ms = 0.0;
 };
 
@@ -144,6 +145,9 @@ public:
     DeviceCommonBuffersView GetDeviceCommonBuffersView() const;
 
 private:
+    friend class DenseSubnetworkRuntimeGpu;
+    friend class DenseCudaGraphExecutor;
+    DenseStepLaunch launch_;
     // Refreshes host pending-buffer mirrors from device memory when needed.
     bool SyncPendingHostView(std::string* reason) const;
     // Dense-local neuron count retained after the packed layout is uploaded.
@@ -210,8 +214,9 @@ private:
     int device_sm_count_;
     // Cached maximum block count for linear scan kernels.
     int linear_scan_max_blocks_;
-    // Cached maximum block count for history scan kernels.
-    int history_scan_max_blocks_;
+    // Selected once before graph capture; always a multiple of a warp.
+    int HistoryBlockSize() const;
+    int history_threads_;
     // Cached launch for clearing the Iset bitmap.
     LaunchConfig1D launch_clear_iset_;
     // Cached launch for draining marked Iset bits into pending channels.
@@ -230,13 +235,13 @@ private:
     bool has_dense_post_learning_;
     // True when trigger learning hooks exist.
     bool has_dense_trigger_learning_;
-    // Device copy of pre-delay slices, flattened as [pre_neuron, delay_slot] -> synapse range.
+    // Pre-delay slice entries are incoming CSR positions (Iset bit indices).
     int* d_pre_slice_synapse_ids_;
     // Device copy of each pre-delay slice start offset into d_pre_slice_synapse_ids_.
     int* d_pre_slice_start_;
     // Device copy of each pre-delay slice synapse count.
     int* d_pre_slice_count_;
-    // Per-synapse dense-local post neuron id used by post-learning hooks.
+    // Post neuron by incoming CSR position, used by Mark and post learning.
     int* d_syn_post_neuron_;
     // Per-synapse base weight used when a marked Iset bit is drained to pending channels.
     float* d_syn_weight_;
@@ -333,7 +338,7 @@ private:
     int* d_post_synapse_count_;
     // Device CSR incoming synapse IDs consumed by DrainIsetToPendingKernel.
     int* d_post_synapse_ids_;
-    // Bitset over synapse IDs marked by direct firing-history scan for the current step.
+    // Packed bits over incoming CSR positions; adjacent rows may share a word.
     unsigned int* d_iset_words_;
     // Device mapping from interface slot to dense target neuron id.
     int* d_interface_target_neuron_ids_;
@@ -347,7 +352,9 @@ private:
     std::size_t device_firing_history_capacity_;
     // Allocated capacity of d_post_synapse_ids_.
     std::size_t device_post_synapse_capacity_;
-    // Number of 32-bit words allocated in d_iset_words_.
+    // Synapse Iset (also used by learning), active targets, then one full-scan flag.
+    std::size_t SynapseWordCount() const;
+    std::size_t PropagationWordCount() const;
     std::size_t device_iset_word_capacity_;
     // Allocated capacity of d_interface_target_neuron_ids_.
     std::size_t device_interface_target_capacity_;

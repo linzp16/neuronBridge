@@ -5,6 +5,8 @@
 #include "dense_subnetwork/DenseNeuronModelSpec.h"
 #include "dense_subnetwork/model/DenseNeuronFieldTable.h"
 #include "dense_subnetwork/model/DenseNeuronModelFieldIndex.h"
+#include "gpu_runtime/GpuLaunchConfig.h"
+#include "gpu_runtime/DenseCudaGraphExecutor.h"
 
 #include <cstddef>
 #include <string>
@@ -30,8 +32,10 @@ public:
               std::vector<int>* output_firing_ids,
               std::vector<int>* full_firing_ids,
               bool export_full_firings_to_host,
-              std::string* reason = nullptr);
+              std::string* reason = nullptr,
+              DenseStepLaunch launch = {});
     bool ResetState(std::string* reason = nullptr);
+    bool DownloadFullFirings(std::vector<int>& ids, std::string* reason) const;
     bool SyncHostStateFromDevice(std::string* reason = nullptr) const;
     bool BuildDebugSnapshots(std::vector<DenseNeuronDebugSnapshot>* out,
                              std::string* reason = nullptr) const;
@@ -41,6 +45,7 @@ public:
     const unsigned char* device_current_did_fire() const;
 
 private:
+    friend class DenseSubnetworkRuntimeGpu;
     void DestroyDeviceBuffers();
     bool ResetStateFieldsGpu(std::string* reason);
     bool DownloadFieldsToHost(DenseNeuronHostFieldTable* out, std::string* reason) const;
@@ -60,6 +65,11 @@ private:
     std::size_t int_pool_size_;
     std::size_t byte_pool_size_;
     int neuron_count_;
+    LaunchConfig1D update_launch_{};
+    int update_factory_id_ = 0;
+    DenseBoundFields bound_fields_{};
+    bool use_bound_fields_ = false;
+    bool BindUpdateFields();
     float dt_ms_;
     bool initialized_;
     bool device_ready_;
@@ -68,6 +78,7 @@ private:
     std::vector<int> model_id_by_neuron_;
     std::vector<unsigned char> active_mask_;
     std::vector<unsigned char> output_neuron_mask_;
+    bool has_output_neurons_ = false;
     int* d_model_id_by_neuron_;
     unsigned char* d_active_mask_;
     unsigned char* d_output_neuron_mask_;

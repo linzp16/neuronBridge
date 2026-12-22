@@ -161,6 +161,8 @@ public:
     bool PrepareInterfaceInputsForStep(int time_step, std::string* reason = nullptr);
     // Runs propagation, neuron update, and output collection for one step.
     bool RunStep(std::string* reason = nullptr);
+    void BeginBatch() { graph_.BeginBatch(); }
+    bool EndBatch(std::string* reason) { return graph_.EndBatch(reason); }
     // Allocates host-side channelized interface staging.
     bool AllocateInterfaceStateVectors(std::string* reason = nullptr);
     // Releases host-side channelized interface staging.
@@ -221,6 +223,9 @@ public:
     bool IsGpuBackendReady() const;
 
 private:
+    friend class DenseCudaGraphExecutor;
+    mutable DenseCudaGraphExecutor graph_;
+    bool SubmitGpuStep(std::string* reason);
     // Refreshes diagnostic host-side mirrors from GPU-owned firing history.
     bool RefreshHostDebugViews(std::string* reason) const;
     // Accumulates one interface contribution into the fixed per-slot host record table.
@@ -262,7 +267,9 @@ private:
     int neuron_count_;
     // Number of external input interface slots staged before GPU upload.
     int interface_state_count_;
-    // Fixed per-slot host records uploaded every step into propagation_runtime_.
+    // Current levels persist on device; spike deltas must be cleared after use.
+    bool interface_values_dirty_ = true;
+    bool has_interface_deltas_ = false;
     std::vector<InterfaceChannelValue> host_interface_channel_values_;
     // Dense interface slot selected by each current connection.
     std::vector<int> interface_current_connection_slot_indices_;
@@ -274,6 +281,8 @@ private:
     int prepared_interface_time_step_;
     // Enables debug snapshots to export all firing neurons instead of visible outputs only.
     bool full_firing_export_enabled_;
+    // Snapshot the export flag at step time, not at readback time.
+    bool step_has_full_firings_ = false;
     // Runtime-owned copy of synaptic weights for debug snapshots.
     mutable std::vector<float> debug_synaptic_weights_;
     // Pending channel selected for each external interface slot.
@@ -289,8 +298,6 @@ private:
     std::vector<int> interface_target_neuron_ids_;
     // Compact host-side output routing lookup used after GPU firing export.
     std::vector<DenseOutputRouteEntry> output_routes_by_source_neuron_;
-    // Host mirror of current-step dense firings exported from the GPU update.
-    std::vector<int> current_step_firing_ids_;
     // Host mirror filtered to output-visible firings exported from the GPU update.
     std::vector<int> current_step_output_firing_ids_;
     // Expanded output spike records routed back to the legacy network.

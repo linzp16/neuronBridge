@@ -90,6 +90,8 @@ public:
     bool FlushInterfaceStateBuffers(int time_step, std::string* reason = nullptr);
     // Runs one dense timestep and schedules dense outputs into the legacy queue.
     bool AdvanceStep(int time_step, EventQueue* event_queue, std::string* reason = nullptr);
+    void BeginBatch();
+    bool EndBatch(std::string* reason);
     // Enables or disables full firing export in debug snapshots.
     void SetFullFiringExportEnabled(bool enabled);
     bool full_firing_export_enabled() const;

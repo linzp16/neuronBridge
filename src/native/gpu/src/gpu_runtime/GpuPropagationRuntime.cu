@@ -139,7 +139,35 @@ __global__ void ApplyDeviceInterfaceChannelValuesKernel(float* pending_channels,
     }
 }
 
-__global__ void ClearIsetWordsKernel(unsigned int* iset_words, int word_count) {
+__global__ void ClearIsetWordsKernel(unsigned int* iset_words, int word_count,
+                                     const int* history_times, const int* history_counts,
+                                     int steps_to_keep, int current_step, int neurons,
+                                     const int* edges_by_delay, int delays, int synapses,
+                                     const int* device_time) {
+    // Estimate arrivals using mean fan-out per delay. An inaccurate estimate
+    // only affects work, never which synapses are delivered.
+    if (blockIdx.x == 0 && threadIdx.x < 32) {
+        if (device_time) current_step = *device_time;
+        float weighted = 0.0f;
+        for (int d = threadIdx.x; d < delays && d <= current_step; d += 32) {
+            const int source = current_step - d;
+            const int slot = source % steps_to_keep;
+            if (history_times[slot] == source) {
+                weighted += static_cast<float>(history_counts[slot]) * edges_by_delay[d];
+            }
+        }
+        for (int offset = 16; offset; offset >>= 1) {
+            weighted += __shfl_down_sync(0xffffffffu, weighted, offset);
+        }
+        if (threadIdx.x == 0) {
+            // At two arrivals per target, uniform routing covers about 86%.
+            constexpr float kFullScanArrivalsPerTarget = 2.0f;
+            // 0: active rows, 1: all rows, 2: all rows with linear bit tests.
+            const bool linear = weighted >= 0.5f * neurons * synapses;
+            iset_words[word_count] = linear ? 2u :
+                static_cast<unsigned int>(weighted >= kFullScanArrivalsPerTarget * neurons * neurons);
+        }
+    }
     for (int index = blockIdx.x * blockDim.x + threadIdx.x;
          index < word_count;
          index += blockDim.x * gridDim.x) {
@@ -147,7 +175,7 @@ __global__ void ClearIsetWordsKernel(unsigned int* iset_words, int word_count) {
     }
 }
 
-__global__ void MarkIsetFromFiringHistorySharedKernel(const int* history_time_steps,
+__global__ void MarkIsetFromFiringHistoryKernel(const int* history_time_steps,
                                                       const int* history_counts,
                                                       const int* history_ids,
                                                       int steps_to_keep,
@@ -157,8 +185,11 @@ __global__ void MarkIsetFromFiringHistorySharedKernel(const int* history_time_st
                                                       int delay_slot_count,
                                                       int current_time_step,
                                                       const int* pre_slice_synapse_ids,
-                                                      unsigned int* iset_words) {
-    // assign the sharing memory
+                                                      unsigned int* iset_words,
+                                                      const int* syn_post_neuron,
+                                                      unsigned int* active_post_words,
+                                                      const unsigned int* full_scan, const int* device_time) {
+    if (device_time) current_time_step = *device_time;
     __shared__ int shared_firing_ids[64];
     const int delay_slot = blockIdx.y;
     // scan the source firing time
@@ -172,45 +203,47 @@ __global__ void MarkIsetFromFiringHistorySharedKernel(const int* history_time_st
     }
     // count the firing neurons
     const int firing_count = history_counts[slot_index];
-    // the first 64 threads of the block scan the firing neurons
-    const int chunk_start = blockIdx.x * 64;
-    if (chunk_start >= firing_count) {
-        return;
-    }
-
-    const int load_count = min(64, firing_count - chunk_start);
-    // load the 64 firing neuron ids to the shared memory in each block
-    if (threadIdx.x < 64) {
-        shared_firing_ids[threadIdx.x] =
-            (threadIdx.x < load_count)
-                ? history_ids[slot_index * slot_capacity + chunk_start + threadIdx.x]
-                : -1;
-    }
-    __syncthreads();
-    // mark the iset words,each wrap process a single neuron, a wrap contain 32 threads, a block contain 4 wraps
-    const int lane = threadIdx.x & 31; 
+    const bool mark_targets = !*full_scan;
+    const int lane = threadIdx.x & 31;
     const int warp_id = threadIdx.x >> 5;
     const int warp_count = blockDim.x >> 5;
-    // wrap 0 process the 0,4,8....
-    // wrap 1 process the 1,5,9....
-    // 4 spiking neuron a processed in the same time by 4 wraps
-    for (int local_index = warp_id; local_index < load_count; local_index += warp_count) {
-        // get the pre_neuron id
-        const int pre_neuron = shared_firing_ids[local_index];
-        if (pre_neuron < 0) {
-            continue;
-        }
-        // find the synapse stretch out from the pre_neuron
+    const auto mark_source = [=](int pre_neuron) {
+        if (pre_neuron < 0 || pre_neuron >= slot_capacity) return;
         const int flat_index = pre_neuron * delay_slot_count + delay_slot;
-        const int slice_start = pre_slice_start[flat_index];
-        const int slice_count = pre_slice_count[flat_index];
-        for (int offset = lane; offset < slice_count; offset += 32) {
-            // each thread marks the iset
-            const int synapse_id = pre_slice_synapse_ids[slice_start + offset];
-            const int word_index = synapse_id >> 5;
-            const unsigned int mask = 1u << (synapse_id & 31);
-            atomicOr(&iset_words[word_index], mask);
+        const int start = pre_slice_start[flat_index];
+        const int count = pre_slice_count[flat_index];
+        for (int offset = lane; offset < count; offset += 32) {
+            const int id = pre_slice_synapse_ids[start + offset];
+            atomicOr(&iset_words[id >> 5], 1u << (id & 31));
+            if (mark_targets) {
+                const int post = syn_post_neuron[id];
+                if (post >= 0 && post < slot_capacity) {
+                    atomicOr(&active_post_words[post >> 5], 1u << (post & 31));
+                }
+            }
         }
+    };
+    // A slot-wide decision keeps every block's barriers uniform. Small bursts
+    // would otherwise serialize up to 64 sources on one block.
+    constexpr int kDirectWarpLimit = 256;
+    if (firing_count <= kDirectWarpLimit) {
+        for (int i = blockIdx.x * warp_count + warp_id; i < firing_count;
+             i += gridDim.x * warp_count) {
+            mark_source(history_ids[slot_index * slot_capacity + i]);
+        }
+        return;
+    }
+    // The grid is capped by SM count, not by the maximum number of firings.
+    for (int chunk = blockIdx.x * 64; chunk < firing_count; chunk += gridDim.x * 64) {
+        const int load_count = min(64, firing_count - chunk);
+        if (threadIdx.x < load_count) {
+            shared_firing_ids[threadIdx.x] = history_ids[slot_index * slot_capacity + chunk + threadIdx.x];
+        }
+        __syncthreads();
+        for (int local = warp_id; local < load_count; local += warp_count) {
+            mark_source(shared_firing_ids[local]);
+        }
+        __syncthreads();  // Finish all readers before reusing the shared IDs.
     }
 }
 
@@ -224,26 +257,29 @@ __global__ void DrainIsetToPendingKernel(float* pending_channels,
                                          const unsigned char* syn_effect_channel,
                                          const float* syn_effect_scale,
                                          const unsigned int* iset_words,
+                                         const unsigned int* active_post_words,
+                                         const unsigned int* full_scan,
                                          int neuron_count) {
+    const unsigned int mode = *full_scan;
+    const bool scan_all = mode != 0;
     // get the post neuron id
     for (int post_neuron = blockIdx.x * blockDim.x + threadIdx.x;
          post_neuron < neuron_count;
          post_neuron += blockDim.x * gridDim.x) {
+        // A target can have pending boundary inputs even without internal arrivals.
+        // Skip only the incoming CSR scan, leaving its pending channels intact.
+        if (!scan_all && (active_post_words[post_neuron >> 5] & (1u << (post_neuron & 31))) == 0u) {
+            continue;
+        }
         // get the start of the synapse slice
         const int start = post_synapse_start[post_neuron];
         // get the number of synapse in the slice
         const int count = post_synapse_count[post_neuron];
         // init the channel count
         float total_channels[kDrainPendingChannelCapacity] = {};
-        for (int offset = 0; offset < count; ++offset) {
-            // scan all the input synapse
-            const int synapse_id = post_synapse_ids[start + offset];
-            // get the iset mark of the synapse
-            const unsigned int word = iset_words[synapse_id >> 5];
-            const unsigned int mask = 1u << (synapse_id & 31);
-            if ((word & mask) == 0u) {
-                continue;
-            }
+        if (count == 0) continue;
+        const auto accumulate = [&](int position) {
+            const int synapse_id = post_synapse_ids[position];
             const float weight = syn_weight[synapse_id];
             const int channel = static_cast<int>(syn_effect_channel[synapse_id]);
             const float scale = syn_effect_scale != nullptr ? syn_effect_scale[synapse_id] : 1.0f;
@@ -252,6 +288,25 @@ __global__ void DrainIsetToPendingKernel(float* pending_channels,
                 channel < kDrainPendingChannelCapacity) {
                 // append the effect on the channel
                 total_channels[channel] += weight * scale;
+            }
+        };
+        const int end = start + count;
+        if (mode == 2u) {
+            // With many arrivals, avoid the serial dependency of extracting
+            // each bit. The density estimate never substitutes for a bit test.
+            for (int pos = start; pos < end; ++pos) {
+                if (iset_words[pos >> 5] & (1u << (pos & 31))) accumulate(pos);
+            }
+        } else {
+            const int last = (end - 1) >> 5;
+            for (int w = start >> 5; w <= last; ++w) {
+                unsigned int bits = iset_words[w];
+                if (w == (start >> 5)) bits &= ~0u << (start & 31);
+                if (w == last) bits &= ~0u >> ((32 - (end & 31)) & 31);
+                while (bits) {
+                    accumulate((w << 5) + (__ffs(bits) - 1));
+                    bits &= bits - 1;
+                }
             }
         }
         for (int channel = 0;
@@ -266,6 +321,7 @@ __global__ void DrainIsetToPendingKernel(float* pending_channels,
 }
 
 __global__ void ApplyDenseLearningPreKernel(float* syn_weight,
+                                            const int* post_synapse_ids,
                                             const int* syn_plastic_rule_id,
                                             const int* syn_plastic_model_id,
                                             const unsigned char* syn_plastic_flags,
@@ -279,15 +335,16 @@ __global__ void ApplyDenseLearningPreKernel(float* syn_weight,
     // Pre learning is driven by the same Iset bits used for propagation. Each
     // CUDA thread owns one synapse and applies the rule only when the pre spike
     // reached that synapse in this propagation step.
-    for (int synapse_id = blockIdx.x * blockDim.x + threadIdx.x;
-         synapse_id < synapse_count;
-         synapse_id += blockDim.x * gridDim.x) {
+    for (int position = blockIdx.x * blockDim.x + threadIdx.x;
+         position < synapse_count;
+         position += blockDim.x * gridDim.x) {
         // get the iset word and mask
-        const unsigned int word = iset_words[synapse_id >> 5];
-        const unsigned int mask = 1u << (synapse_id & 31);
+        const unsigned int word = iset_words[position >> 5];
+        const unsigned int mask = 1u << (position & 31);
         if ((word & mask) == 0u) {
             continue;
         }
+        const int synapse_id = post_synapse_ids[position];
         // get the rule id to see whether it is a learnable weight
         const int plastic_rule_id = syn_plastic_rule_id[synapse_id];
         if (plastic_rule_id < 0) {
@@ -316,6 +373,7 @@ __global__ void ApplyDenseLearningPreKernel(float* syn_weight,
 }
 
 __global__ void ApplyDenseLearningTriggerKernel(float* syn_weight,
+                                                const int* post_synapse_ids,
                                                 const unsigned char* syn_type,
                                                 const int* syn_trigger_rule_id,
                                                 const int* syn_trigger_model_id,
@@ -330,15 +388,16 @@ __global__ void ApplyDenseLearningTriggerKernel(float* syn_weight,
                                                 float dt_ms) {
     // Trigger learning is separate from plastic pre learning because legacy
     // TriggerRule events route updates to other plastic synapses on the target neuron.
-    for (int synapse_id = blockIdx.x * blockDim.x + threadIdx.x;
-         synapse_id < synapse_count;
-         synapse_id += blockDim.x * gridDim.x) {
+    for (int position = blockIdx.x * blockDim.x + threadIdx.x;
+         position < synapse_count;
+         position += blockDim.x * gridDim.x) {
         // find the iset mark
-        const unsigned int word = iset_words[synapse_id >> 5];
-        const unsigned int mask = 1u << (synapse_id & 31);
+        const unsigned int word = iset_words[position >> 5];
+        const unsigned int mask = 1u << (position & 31);
         if ((word & mask) == 0u) {
             continue;
         }
+        const int synapse_id = post_synapse_ids[position];
         // get the trigger rule id to see whether it is a learnable weight
         const int trigger_rule_id = syn_trigger_rule_id[synapse_id];
         if (trigger_rule_id < 0 ||
@@ -367,6 +426,7 @@ __global__ void ApplyDenseLearningTriggerKernel(float* syn_weight,
 }
 
 __global__ void ApplyDenseLearningPostKernel(float* syn_weight,
+                                             const int* post_synapse_ids,
                                              const int* syn_post_neuron,
                                              const int* syn_plastic_rule_id,
                                              const int* syn_plastic_model_id,
@@ -379,15 +439,16 @@ __global__ void ApplyDenseLearningPostKernel(float* syn_weight,
                                              float dt_ms) {
     // Post learning stays synapse-parallel. The per-neuron did-fire array gives
     // O(1) access to the post event without building a separate firing bitmap.
-    for (int synapse_id = blockIdx.x * blockDim.x + threadIdx.x;
-         synapse_id < synapse_count;
-         synapse_id += blockDim.x * gridDim.x) {
+    for (int position = blockIdx.x * blockDim.x + threadIdx.x;
+         position < synapse_count;
+         position += blockDim.x * gridDim.x) {
+        const int synapse_id = post_synapse_ids[position];
         const int plastic_rule_id = syn_plastic_rule_id[synapse_id];
         if (plastic_rule_id < 0 ||
             (syn_plastic_flags[synapse_id] & kDenseLearningUsesPost) == 0u) {
             continue;
         }
-        const int post_neuron = syn_post_neuron[synapse_id];
+        const int post_neuron = syn_post_neuron[position];
         if (post_neuron < 0 || current_did_fire[post_neuron] == 0u) {
             continue;
         }
@@ -416,13 +477,16 @@ __global__ void InitializeHistoryMetadataKernel(int* time_steps, int* counts, in
 }
 
 __global__ void RecordCurrentFiringsToHistoryKernel(const int* current_firing_ids,
-                                                    int current_firing_count,
+                                                    const int* firing_count,
                                                     int* history_time_steps,
                                                     int* history_counts,
                                                     int* history_ids,
                                                     int steps_to_keep,
                                                     int slot_capacity,
-                                                    int current_time_step) {
+                                                    int current_time_step, const int* device_time) {
+    if (device_time) current_time_step = *device_time;
+    // One ID at most per neuron; never index outside the allocated slot.
+    const int current_firing_count = min(max(*firing_count, 0), slot_capacity);
     const int slot_index = current_time_step % steps_to_keep;
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         // write the time to history time step
@@ -573,7 +637,7 @@ bool GpuPropagationRuntime::InitializeDeviceBuffers(const GpuPropagationLayout& 
         return false;
     }
     if (!CheckCuda(cudaMalloc(reinterpret_cast<void**>(&d_pre_slice_count_),
-                              sizeof(int) * layout.pre_delay_slices.count.size()),
+                              sizeof(int) * (layout.pre_delay_slices.count.size() + delay_slot_count_)),
                    "cudaMalloc(d_pre_slice_count_)", reason)) {
         DestroyDeviceBuffers();
         return false;
@@ -798,8 +862,7 @@ bool GpuPropagationRuntime::InitializeDeviceBuffers(const GpuPropagationLayout& 
             DestroyDeviceBuffers();
             return false;
         }
-        // caculate the number of words needed to store the iset
-        const std::size_t iset_word_count = (static_cast<std::size_t>(synapse_count_) + 31u) / 32u;
+        const std::size_t iset_word_count = PropagationWordCount();
         if (iset_word_count > 0) {
             if (!CheckCuda(cudaMalloc(reinterpret_cast<void**>(&d_iset_words_),
                                       sizeof(unsigned int) * iset_word_count),
@@ -811,14 +874,29 @@ bool GpuPropagationRuntime::InitializeDeviceBuffers(const GpuPropagationLayout& 
         }
         device_post_synapse_capacity_ = post_synapse_ids_.size();
     }
-    // copy the synapse layout to the device
-    if (!CheckCuda(cudaMemcpy(d_pre_slice_synapse_ids_,
-                              layout.pre_delay_slices.synapse_ids.data(),
-                              sizeof(int) * layout.pre_delay_slices.synapse_ids.size(),
-                              cudaMemcpyHostToDevice),
-                   "cudaMemcpy(pre_slice_synapse_ids)", reason)) {
-        DestroyDeviceBuffers();
-        return false;
+    // Reuse the two existing device arrays. Only the host needs the inverse map.
+    {
+        std::vector<int> positions(synapse_count_);
+        for (int pos = 0; pos < synapse_count_; ++pos) {
+            positions[post_synapse_ids_[pos]] = pos;
+        }
+        auto entries = layout.pre_delay_slices.synapse_ids;
+        for (int& id : entries) {
+            if (id < 0 || id >= synapse_count_) {
+                if (reason) *reason = "invalid pre-delay synapse index";
+                DestroyDeviceBuffers();
+                return false;
+            }
+            id = positions[id];
+        }
+        if (!CheckCuda(cudaMemcpy(d_pre_slice_synapse_ids_,
+                                  entries.data(),
+                                  sizeof(int) * entries.size(),
+                                  cudaMemcpyHostToDevice),
+                       "cudaMemcpy(pre_slice_synapse_ids)", reason)) {
+            DestroyDeviceBuffers();
+            return false;
+        }
     }
     if (!CheckCuda(cudaMemcpy(d_pre_slice_start_,
                               layout.pre_delay_slices.start.data(),
@@ -836,6 +914,17 @@ bool GpuPropagationRuntime::InitializeDeviceBuffers(const GpuPropagationLayout& 
         DestroyDeviceBuffers();
         return false;
     }
+    // Append immutable delay totals after the [pre, delay] count table.
+    std::vector<int> edges_by_delay(delay_slot_count_, 0);
+    for (std::size_t i = 0; i < layout.pre_delay_slices.count.size(); ++i) {
+        edges_by_delay[i % delay_slot_count_] += layout.pre_delay_slices.count[i];
+    }
+    if (!CheckCuda(cudaMemcpy(d_pre_slice_count_ + layout.pre_delay_slices.count.size(),
+                              edges_by_delay.data(), sizeof(int) * edges_by_delay.size(),
+                              cudaMemcpyHostToDevice), "cudaMemcpy(edges_by_delay)", reason)) {
+        DestroyDeviceBuffers();
+        return false;
+    }
     if (!CheckCuda(cudaMemcpy(d_syn_weight_,
                               layout.synapses.weight.data(),
                               sizeof(float) * layout.synapses.weight.size(),
@@ -845,8 +934,12 @@ bool GpuPropagationRuntime::InitializeDeviceBuffers(const GpuPropagationLayout& 
         return false;
     }
     if (d_syn_post_neuron_ != nullptr) {
+        std::vector<int> posts(synapse_count_);
+        for (int pos = 0; pos < synapse_count_; ++pos) {
+            posts[pos] = layout.synapses.post_neuron[post_synapse_ids_[pos]];
+        }
         if (!CheckCuda(cudaMemcpy(d_syn_post_neuron_,
-                                  layout.synapses.post_neuron.data(),
+                                  posts.data(),
                                   sizeof(int) * layout.synapses.post_neuron.size(),
                                   cudaMemcpyHostToDevice),
                        "cudaMemcpy(syn_post_neuron)", reason)) {
@@ -1109,7 +1202,6 @@ bool GpuPropagationRuntime::InitializeDeviceBuffers(const GpuPropagationLayout& 
     device_ready_ = true;
     device_firing_history_capacity_ = firing_history_capacity;
     device_post_synapse_capacity_ = post_synapse_ids_.size();
-    device_iset_word_capacity_ = (static_cast<std::size_t>(synapse_count_) + 31u) / 32u;
     device_interface_target_capacity_ = 0;
     device_interface_state_capacity_ = 0;
     device_interface_state_count_ = 0;
@@ -1415,7 +1507,7 @@ void GpuPropagationRuntime::DestroyDeviceBuffers() {
     d_d2d_copy_count_ = 0;
     device_sm_count_ = 1;
     linear_scan_max_blocks_ = 1;
-    history_scan_max_blocks_ = 1;
+    history_threads_ = 128;
     launch_clear_iset_ = LaunchConfig1D{};
     launch_drain_iset_ = LaunchConfig1D{};
     launch_learning_synapse_ = LaunchConfig1D{};
@@ -1536,7 +1628,7 @@ bool GpuPropagationRuntime::ApplyInterfaceStateVectorsGpu(std::string* reason) {
     }
     const LaunchConfig1D launch =
         MakeRuntimeLaunchConfig(interface_count, 256, linear_scan_max_blocks_);
-    ApplyBoundaryStateVectorKernel<<<launch.blocks, launch.threads>>>(
+    ApplyBoundaryStateVectorKernel<<<launch.blocks, launch.threads, 0, launch_.stream>>>(
         d_pending_channels_,
         pending_channel_count_,
         pending_channel_stride_,
@@ -1544,8 +1636,7 @@ bool GpuPropagationRuntime::ApplyInterfaceStateVectorsGpu(std::string* reason) {
         interface_count,
         d_interface_target_neuron_ids_,
         static_cast<int>(interface_target_neuron_ids_.size()));
-    if (!CheckCuda(cudaGetLastError(), "launch ApplyBoundaryStateVectorKernel", reason) ||
-        !CheckCuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize(apply interface state vectors)", reason)) {
+    if (!CheckCuda(cudaGetLastError(), "launch ApplyBoundaryStateVectorKernel", reason)) {
         return false;
     }
     pending_host_view_dirty_ = true;
@@ -1666,9 +1757,10 @@ void GpuPropagationRuntime::BuildCachedLaunchConfigs() {
     device_sm_count_ = QuerySmCount();
     linear_scan_max_blocks_ =
         MaxBlocksFromSmCount(device_sm_count_, kLinearScanBlocksPerSm);
-    history_scan_max_blocks_ =
+    history_threads_ = HistoryBlockSize();
+    const int history_scan_max_blocks =
         MaxBlocksFromSmCount(device_sm_count_, kHistoryScanBlocksPerSm);
-    const int word_count = static_cast<int>(device_iset_word_capacity_);
+    const int word_count = static_cast<int>(device_iset_word_capacity_) - 1;
     launch_clear_iset_ =
         MakeRuntimeLaunchConfig(word_count, 256, linear_scan_max_blocks_);
     launch_drain_iset_ =
@@ -1680,8 +1772,8 @@ void GpuPropagationRuntime::BuildCachedLaunchConfigs() {
     const int firing_capacity = std::max(1, neuron_count_);
     history_blocks_x_ =
         MakeCappedGridXWithMaxBlocks(
-            std::max(1, CeilDivInt(firing_capacity, 64)),
-            history_scan_max_blocks_);
+            CeilDivInt(firing_capacity, history_threads_ / 32),
+            history_scan_max_blocks);
 }
 
 bool GpuPropagationRuntime::RunGpuIsetPropagation(std::string* reason) {
@@ -1699,6 +1791,7 @@ bool GpuPropagationRuntime::RunGpuIsetPropagation(std::string* reason) {
         return true;
     }
     if (d_iset_words_ == nullptr ||
+        d_syn_post_neuron_ == nullptr ||
         d_firing_history_time_steps_ == nullptr ||
         d_firing_history_counts_ == nullptr ||
         d_firing_history_ids_ == nullptr ||
@@ -1726,23 +1819,27 @@ bool GpuPropagationRuntime::RunGpuIsetPropagation(std::string* reason) {
 
     const auto start = std::chrono::steady_clock::now();
 
-    const int word_count = static_cast<int>(device_iset_word_capacity_);
+    // The final word is written only by lane zero, never by the clear loop.
+    const int word_count = static_cast<int>(device_iset_word_capacity_) - 1;
+    const unsigned int* full_scan = d_iset_words_ + word_count;
     if (word_count > 0) {
-        ClearIsetWordsKernel<<<launch_clear_iset_.blocks, launch_clear_iset_.threads>>>(
-            d_iset_words_,
-            word_count);
+        ClearIsetWordsKernel<<<launch_clear_iset_.blocks, launch_clear_iset_.threads, 0, launch_.stream>>>(
+            d_iset_words_, word_count, d_firing_history_time_steps_, d_firing_history_counts_,
+            config_.steps_to_keep, current_time_step_, neuron_count_,
+            d_pre_slice_count_ + static_cast<std::size_t>(neuron_count_) * delay_slot_count_,
+            delay_slot_count_, synapse_count_, launch_.device_time);
         if (!CheckCuda(cudaGetLastError(), "launch ClearIsetWordsKernel(history scan)", reason)) {
             return false;
         }
     }
 
     const int firing_capacity = std::max(1, neuron_count_);
-    const int history_threads = 128;
     // Each Y-grid row scans one delay slot directly from the GPU firing history ring.
     dim3 history_grid(static_cast<unsigned int>(history_blocks_x_),
                       static_cast<unsigned int>(std::max(1, delay_slot_count_)),
                       1u);
-    MarkIsetFromFiringHistorySharedKernel<<<history_grid, history_threads>>>(
+    unsigned int* active_post_words = d_iset_words_ + SynapseWordCount();
+    MarkIsetFromFiringHistoryKernel<<<history_grid, history_threads_, 0, launch_.stream>>>(
         d_firing_history_time_steps_,
         d_firing_history_counts_,
         d_firing_history_ids_,
@@ -1753,12 +1850,15 @@ bool GpuPropagationRuntime::RunGpuIsetPropagation(std::string* reason) {
         delay_slot_count_,
         current_time_step_,
         d_pre_slice_synapse_ids_,
-        d_iset_words_);
-    if (!CheckCuda(cudaGetLastError(), "launch MarkIsetFromFiringHistorySharedKernel", reason)) {
+        d_iset_words_,
+        d_syn_post_neuron_,
+        active_post_words,
+        full_scan, launch_.device_time);
+    if (!CheckCuda(cudaGetLastError(), "launch MarkIsetFromFiringHistoryKernel", reason)) {
         return false;
     }
 
-    DrainIsetToPendingKernel<<<launch_drain_iset_.blocks, launch_drain_iset_.threads>>>(
+    DrainIsetToPendingKernel<<<launch_drain_iset_.blocks, launch_drain_iset_.threads, 0, launch_.stream>>>(
         d_pending_channels_,
         pending_channel_count_,
         pending_channel_stride_,
@@ -1769,6 +1869,8 @@ bool GpuPropagationRuntime::RunGpuIsetPropagation(std::string* reason) {
         d_syn_effect_channel_,
         d_syn_effect_scale_,
         d_iset_words_,
+        active_post_words,
+        full_scan,
         neuron_count_);
     if (!CheckCuda(cudaGetLastError(), "launch DrainIsetToPendingKernel(history scan)", reason)) {
         return false;
@@ -1777,8 +1879,9 @@ bool GpuPropagationRuntime::RunGpuIsetPropagation(std::string* reason) {
     // Keep the learning hook adjacent to propagation while preserving synapse
     // parallelism instead of scanning connections serially inside the drain.
     if (has_dense_pre_learning_) {
-        ApplyDenseLearningPreKernel<<<launch_learning_synapse_.blocks, launch_learning_synapse_.threads>>>(
+    ApplyDenseLearningPreKernel<<<launch_learning_synapse_.blocks, launch_learning_synapse_.threads>>>(
             d_syn_weight_,
+            d_post_synapse_ids_,
             d_syn_plastic_rule_id_,
             d_syn_plastic_model_id_,
             d_syn_plastic_flags_,
@@ -1794,8 +1897,9 @@ bool GpuPropagationRuntime::RunGpuIsetPropagation(std::string* reason) {
         }
     }
     if (has_dense_trigger_learning_) {
-        ApplyDenseLearningTriggerKernel<<<launch_learning_synapse_.blocks, launch_learning_synapse_.threads>>>(
+    ApplyDenseLearningTriggerKernel<<<launch_learning_synapse_.blocks, launch_learning_synapse_.threads>>>(
             d_syn_weight_,
+            d_post_synapse_ids_,
             d_syn_type_,
             d_syn_trigger_rule_id_,
             d_syn_trigger_model_id_,
@@ -1813,10 +1917,7 @@ bool GpuPropagationRuntime::RunGpuIsetPropagation(std::string* reason) {
         }
     }
 
-    if (!CheckCuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize", reason)) {
-        return false;
-    }
-
+    // Host submission time only; graph replay does not submit individual kernels.
     profiling_.slice_propagation_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     profiling_.pending_flush_ms = 0.0;
@@ -1834,7 +1935,7 @@ bool GpuPropagationRuntime::ApplyPostLearningFromDeviceFiringsGpu(const unsigned
         }
         return false;
     }
-    if (synapse_count_ <= 0) {
+    if (!has_dense_post_learning_) {
         return true;
     }
     if (d_current_did_fire == nullptr ||
@@ -1854,6 +1955,7 @@ bool GpuPropagationRuntime::ApplyPostLearningFromDeviceFiringsGpu(const unsigned
     // learning can therefore scan synapses directly and test their post neuron.
     ApplyDenseLearningPostKernel<<<launch_post_learning_.blocks, launch_post_learning_.threads>>>(
         d_syn_weight_,
+        d_post_synapse_ids_,
         d_syn_post_neuron_,
         d_syn_plastic_rule_id_,
         d_syn_plastic_model_id_,
@@ -1864,8 +1966,7 @@ bool GpuPropagationRuntime::ApplyPostLearningFromDeviceFiringsGpu(const unsigned
         synapse_count_,
         current_time_step_,
         config_.dt_ms);
-    if (!CheckCuda(cudaGetLastError(), "launch ApplyDenseLearningPostKernel", reason) ||
-        !CheckCuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize(dense post learning)", reason)) {
+    if (!CheckCuda(cudaGetLastError(), "launch ApplyDenseLearningPostKernel", reason)) {
         return false;
     }
     profiling_.learning_apply_ms +=
@@ -1896,49 +1997,20 @@ bool GpuPropagationRuntime::CommitCurrentDeviceFiringsFromExternal(int time_step
         return false;
     }
     const int firing_capacity = std::max(1, neuron_count_);
-    // Copy only the count to host for launch sizing and validation. The firing
-    // ids stay in the producer-owned device buffer and are read directly by the
-    // history-recording kernel below.
-    int current_firing_count = 0;
-    if (!CheckCuda(cudaMemcpy(&current_firing_count,
-                              d_external_firing_count,
-                              sizeof(int),
-                              cudaMemcpyDeviceToHost),
-                   "cudaMemcpy(external firing count -> host)", reason)) {
-        return false;
-    }
-    if (current_firing_count < 0 || current_firing_count > firing_capacity) {
-        if (reason != nullptr) {
-            *reason = "external firing count is out of range";
-        }
-        return false;
-    }
-    // if there are some firing neurons in current steps
-    if (current_firing_count > 0) {
-        const LaunchConfig1D launch =
-            MakeRuntimeLaunchConfig(current_firing_count, 256, linear_scan_max_blocks_);
-        RecordCurrentFiringsToHistoryKernel<<<launch.blocks, launch.threads>>>(
-            d_external_firing_ids,
-            current_firing_count,
-            d_firing_history_time_steps_,
-            d_firing_history_counts_,
-            d_firing_history_ids_,
-            config_.steps_to_keep,
-            firing_capacity,
-            time_step);
-    } else {
-        RecordCurrentFiringsToHistoryKernel<<<1, 1>>>(
-            d_external_firing_ids,
-            0,
-            d_firing_history_time_steps_,
-            d_firing_history_counts_,
-            d_firing_history_ids_,
-            config_.steps_to_keep,
-            firing_capacity,
-            time_step);
-    }
+    // The producer and the history writer share a stream. Size the
+    // grid by capacity so the actual firing count need not travel to the CPU.
+    const auto launch = MakeRuntimeLaunchConfig(firing_capacity, 256, linear_scan_max_blocks_);
+    RecordCurrentFiringsToHistoryKernel<<<launch.blocks, launch.threads, 0, launch_.stream>>>(
+        d_external_firing_ids,
+        d_external_firing_count,
+        d_firing_history_time_steps_,
+        d_firing_history_counts_,
+        d_firing_history_ids_,
+        config_.steps_to_keep,
+        firing_capacity,
+        time_step, launch_.device_time);
     if (!CheckCuda(cudaGetLastError(), "launch RecordCurrentFiringsToHistoryKernel(external)", reason) ||
-        !CheckCuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize(record external firings)", reason)) {
+        (!launch_.stream && !CheckCuda(cudaStreamSynchronize(nullptr), "finish dense step", reason))) {
         return false;
     }
 

@@ -13,6 +13,7 @@
 #include <fstream>
 #include <string>
 #include <chrono>
+#include <stdexcept>
 #include <thread>
 #include <cstdlib>
 #include <algorithm>
@@ -43,6 +44,26 @@
 #endif
 
 namespace {
+
+// Only the offline single-queue driver may leave dense work in flight.
+class DenseBatchScope {
+public:
+    explicit DenseBatchScope(npgr::DenseSubnetworkModel* model) : model_(model) {
+        if (model_) model_->BeginBatch();
+    }
+    ~DenseBatchScope() {
+        if (model_) model_->EndBatch(nullptr);
+    }
+    void Finish() {
+        if (!model_) return;
+        std::string reason;
+        const bool ok = model_->EndBatch(&reason);
+        model_ = nullptr;
+        if (!ok) throw std::runtime_error(reason);
+    }
+private:
+    npgr::DenseSubnetworkModel* model_;
+};
 
 bool HasDenseMonitorTargets(const Simulation* simulation) {
 	if (simulation == NULL) {
@@ -381,6 +402,8 @@ void Simulation::InitSimulation() {
 }
 
 void Simulation::RunSimulationStep(int runsteps) {
+    DenseBatchScope dense_batch(!RealtimeEnabled && NumberOfQueue == 1 &&
+        dense_subnetworks.size() == 1 && runsteps > 1 ? dense_subnetworks.front() : nullptr);
 	Event* newEvent;
 	int time;
 	int OpenmpIndex; //线程索引
@@ -467,6 +490,7 @@ void Simulation::RunSimulationStep(int runsteps) {
 		}
 
 	}
+    dense_batch.Finish();
 	const long long monitor_capture_start_ns = bench_profile::now_ns();
 	this->CaptureDebugMonitorStep(this->currenttime != NULL ? this->currenttime[0] : 0, NULL);
 	bench_profile::run_step_monitor_capture_ns.fetch_add(

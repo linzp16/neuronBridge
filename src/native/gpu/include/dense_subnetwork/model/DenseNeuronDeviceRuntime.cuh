@@ -25,6 +25,20 @@ using DenseDeviceModelUpdateFn = unsigned char (*)(
     float dt_ms,
     int* fired_field_id);
 
+struct DenseDirectSlots {
+    __device__ int operator[](int slot) const { return slot; }
+};
+
+__device__ inline float* DeviceFloatField(const DenseBoundFields& fields, int slot) {
+    return static_cast<float*>(fields.slots[slot]);
+}
+__device__ inline int* DeviceIntField(const DenseBoundFields& fields, int slot) {
+    return static_cast<int*>(fields.slots[slot]);
+}
+__device__ inline unsigned char* DeviceByteField(const DenseBoundFields& fields, int slot) {
+    return static_cast<unsigned char*>(fields.slots[slot]);
+}
+
 __device__ inline float* DeviceFloatField(DenseNeuronDeviceFieldTable fields, int field_id) {
     const DenseDeviceFieldSpan span = fields.field_spans[field_id];
     return fields.float_pool + span.offset;

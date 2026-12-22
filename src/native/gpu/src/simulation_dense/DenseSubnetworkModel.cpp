@@ -246,21 +246,29 @@ bool DenseSubnetworkModel::BindInterfaceDeviceSource(
 }
 
 bool DenseSubnetworkModel::FlushInterfaceStateBuffers(int time_step, std::string* reason) {
+    const long long flush_start_ns = DenseNowNs();
     if (!runtime_.PrepareInterfaceInputsForStep(time_step, reason)) {
         return false;
     }
-    return runtime_.UploadInterfaceChannelValues(reason);
+    const bool uploaded = runtime_.UploadInterfaceChannelValues(reason);
+    g_dense_flush_interface_ns.fetch_add(DenseNowNs() - flush_start_ns, std::memory_order_relaxed);
+    return uploaded;
+}
+
+void DenseSubnetworkModel::BeginBatch() {
+    std::lock_guard<std::mutex> lock(input_mutex_);
+    runtime_.BeginBatch();
+}
+
+bool DenseSubnetworkModel::EndBatch(std::string* reason) {
+    std::lock_guard<std::mutex> lock(input_mutex_);
+    return runtime_.EndBatch(reason);
 }
 
 bool DenseSubnetworkModel::AdvanceStep(int time_step, EventQueue* event_queue, std::string* reason) {
     const long long advance_start_ns = DenseNowNs();
     std::lock_guard<std::mutex> lock(input_mutex_);
-    // add the interface spikes to the spike buffer
-    const long long flush_start_ns = DenseNowNs();
-    if (!this->FlushInterfaceStateBuffers(time_step, reason)) {
-        return false;
-    }
-    g_dense_flush_interface_ns.fetch_add(DenseNowNs() - flush_start_ns, std::memory_order_relaxed);
+    // RunStep commits the final interface values under this lock, just before use.
     DenseSubnetworkEvent event(time_step);
     DenseSubnetworkEventResult result;
     // run the subnetwork
