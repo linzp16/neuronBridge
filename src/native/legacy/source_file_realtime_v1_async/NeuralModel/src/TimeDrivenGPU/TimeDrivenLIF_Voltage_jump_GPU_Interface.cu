@@ -37,7 +37,7 @@ __global__ void DeleteLifVoltageJumpClassGPU(TimeDrivenLIF_Voltage_jump_GPU** GP
 
 void TimeDrivenLIF_Voltage_jump_GPU_Interface::DestroyGPUModel() {
     if (this->NeuronModelOnGPU != 0) {
-        DeleteLifVoltageJumpClassGPU<<<1, 1>>>(this->NeuronModelOnGPU);
+        DeleteLifVoltageJumpClassGPU<<<1, 1, 0, this->computeStream>>>(this->NeuronModelOnGPU);
         cudaFree(this->NeuronModelOnGPU);
         this->NeuronModelOnGPU = 0;
     }
@@ -105,9 +105,9 @@ void TimeDrivenLIF_Voltage_jump_GPU_Interface::UpdateState(int index, int time, 
 
 void TimeDrivenLIF_Voltage_jump_GPU_Interface::InitStateVector(int NumberofNeuron, int GPUindex) {
     this->NumberOfNeuron = NumberofNeuron;
-    this->GPU_ID = GPUindex % NumberOfGPU;
-    HANDLE_ERROR(cudaSetDevice(GPUIndex[GPU_ID]));
-    HANDLE_ERROR(cudaGetDeviceProperties(&this->deviceProp, GPUIndex[GPU_ID]));
+    this->GPU_ID = npgr::ConstructionEnvironment().DeviceForQueue(GPUindex);
+    HANDLE_ERROR(cudaSetDevice(GPU_ID));
+    HANDLE_ERROR(cudaGetDeviceProperties(&this->deviceProp, GPU_ID));
     HANDLE_ERROR(cudaEventCreate(&this->sync_event));
     HANDLE_ERROR(cudaStreamCreate(&this->copyStream));
     HANDLE_ERROR(cudaStreamCreate(&this->computeStream));
@@ -159,7 +159,7 @@ void TimeDrivenLIF_Voltage_jump_GPU_Interface::InitializeClassGPU2(int NumberofN
     }
     const int total_thread = this->gridsize * this->blocksize;
     this->integrationMethodGPUInterface->InitIntegrationMethodOnGPU(this->NumberOfNeuron, total_thread);
-    InitializeLifVoltageJumpClassGPU<<<1, 1>>>(
+    InitializeLifVoltageJumpClassGPU<<<1, 1, 0, this->computeStream>>>(
         this->NeuronModelOnGPU,
         integration_name_gpu,
         this->V_rest,
@@ -172,7 +172,7 @@ void TimeDrivenLIF_Voltage_jump_GPU_Interface::InitializeClassGPU2(int NumberofN
         this->timestepdouble,
         this->integrationMethodGPUInterface->d_param);
     HANDLE_ERROR(cudaGetLastError());
-    HANDLE_ERROR(cudaDeviceSynchronize());
+    HANDLE_ERROR(cudaStreamSynchronize(this->computeStream));
     HANDLE_ERROR(cudaFree(integration_name_gpu));
 }
 
@@ -200,7 +200,7 @@ __global__ void InitializeLifVoltageJumpVectorGPU(TimeDrivenLIF_Voltage_jump_GPU
 
 void TimeDrivenLIF_Voltage_jump_GPU_Interface::InitializeVectorNeuronState_GPU2() {
     Neuron_State_Vector_Interface* state = static_cast<Neuron_State_Vector_Interface*>(this->StateVector);
-    InitializeLifVoltageJumpVectorGPU<<<1, 1>>>(
+    InitializeLifVoltageJumpVectorGPU<<<1, 1, 0, this->computeStream>>>(
         this->NeuronModelOnGPU,
         state->NumberofStateVariable,
         state->InitialStateGPU,
@@ -211,7 +211,7 @@ void TimeDrivenLIF_Voltage_jump_GPU_Interface::InitializeVectorNeuronState_GPU2(
         state->InternalSpikeGPU,
         state->NumberofNeuron);
     HANDLE_ERROR(cudaGetLastError());
-    HANDLE_ERROR(cudaDeviceSynchronize());
+    HANDLE_ERROR(cudaStreamSynchronize(this->computeStream));
 }
 
 void TimeDrivenLIF_Voltage_jump_GPU_Interface::InitializeInputCurrentSynapseStructure() {
@@ -236,7 +236,7 @@ void TimeDrivenLIF_Voltage_jump_GPU_Interface::CheckType(Interconnections* inter
         inter->subindex_type = this->CurrentSynapeModel->N_connections[inter->TargetNeuron->index_in_NeuronModel];
         this->CurrentSynapeModel->IncrementNInputCurrentSynapsesPerNeuron(inter->TargetNeuron->index_in_NeuronModel);
     }
-    SetLifVoltageJumpSynapseOnGPU<<<1, 1>>>(this->NeuronModelOnGPU, this->Excited, this->Inhibitory, this->I_EXT);
+    SetLifVoltageJumpSynapseOnGPU<<<1, 1, 0, this->computeStream>>>(this->NeuronModelOnGPU, this->Excited, this->Inhibitory, this->I_EXT);
 }
 
 void TimeDrivenLIF_Voltage_jump_GPU_Interface::SetParameters(std::map<std::string, boost::any> parametermap, float basetimestep) {

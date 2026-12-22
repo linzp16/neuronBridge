@@ -397,7 +397,8 @@ void AddInputConvMainCurrentRoutes(const std::list<InputConvDescription>& input_
 }
 
 void BindInputConvOutputDescriptions(Simulation* simulation,
-                                     const std::vector<InputConvDescription>& input_conv_list) {
+                                     const std::vector<InputConvDescription>& input_conv_list,
+                                     const DenseSubnetworkModel* only_target = nullptr) {
     if (simulation == nullptr) {
         return;
     }
@@ -408,6 +409,10 @@ void BindInputConvOutputDescriptions(Simulation* simulation,
          model_index < simulation->InputConvModelList.size();
          ++model_index) {
         const InputConvDescription& description = input_conv_list[model_index];
+        if (only_target && (description.output_target != InputConvOutputTarget::DenseSubnetwork ||
+                            description.target_dense_subnetwork_name != only_target->name())) {
+            continue;
+        }
         InputConvModel* model = simulation->InputConvModelList[model_index];
         if (model == nullptr) {
             throw std::runtime_error("InputConv binding found a null model");
@@ -636,7 +641,11 @@ bool ResetDenseSubnetwork(Simulation* simulation, int subnetwork_index) {
         return false;
     }
     std::string reason;
-    return simulation->dense_subnetworks[static_cast<std::size_t>(subnetwork_index)]->Reset(&reason);
+    auto* model = simulation->dense_subnetworks[static_cast<std::size_t>(subnetwork_index)];
+    if (!model->Reset(&reason)) return false;
+    // Reset clears borrowed device pointers. Restore only simulation-owned routes for this model.
+    BindInputConvOutputDescriptions(simulation, simulation->InputConvDescriptionList, model);
+    return true;
 }
 
 bool CaptureDenseSubnetworkDebugSnapshot(Simulation* simulation,
@@ -974,6 +983,7 @@ void ResetForNextRound(Simulation* simulation) {
     if (simulation == nullptr || simulation->network == nullptr) {
         return;
     }
+    npgr::DeviceScope primary(simulation->execution.PrimaryDevice());
     simulation->network->ResetDynamicState();
     ResetDenseSubnetworks(simulation);
     simulation->ResetInputConvModels();
@@ -1011,8 +1021,11 @@ void ConstructStreamingMainSimulation(Simulation* simulation,
                                       const streaming::NbnetReader& reader,
                                       int requested_queue_count) {
     if (simulation == nullptr) return;
-    setNumberOfOpenMPQueues(requested_queue_count);
-    simulation->NumberOfQueue = NumberOfOpenMPQueues;
+    simulation->execution = npgr::DiscoverEnvironment(requested_queue_count);
+    simulation->execution.seed = simulation->initialization_seed;
+    simulation->NumberOfQueue = simulation->execution.queues;
+    npgr::ConstructionScope construction(simulation->execution);
+    npgr::DeviceScope primary(simulation->execution.PrimaryDevice());
     simulation->currenttime = new int[simulation->NumberOfQueue]();
     simulation->SimulationEnd = new bool[simulation->NumberOfQueue]();
     simulation->PauseThread = new bool[simulation->NumberOfQueue]();
@@ -1106,8 +1119,11 @@ void ConstructDenseAwareSimulationImpl(Simulation* simulation,
     if (simulation == nullptr) {
         return;
     }
-    setNumberOfOpenMPQueues(requested_queue_count);
-    simulation->NumberOfQueue = NumberOfOpenMPQueues;
+    simulation->execution = npgr::DiscoverEnvironment(requested_queue_count);
+    simulation->execution.seed = simulation->initialization_seed;
+    simulation->NumberOfQueue = simulation->execution.queues;
+    npgr::ConstructionScope construction(simulation->execution);
+    npgr::DeviceScope primary(simulation->execution.PrimaryDevice());
     simulation->currenttime = new int[simulation->NumberOfQueue]();
     
     simulation->SimulationEnd = new bool[simulation->NumberOfQueue]();

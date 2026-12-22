@@ -71,6 +71,7 @@ private:
     bool use_bound_fields_ = false;
     bool BindUpdateFields();
     float dt_ms_;
+    unsigned int seed_ = 0;
     bool initialized_;
     bool device_ready_;
     mutable bool host_state_dirty_;

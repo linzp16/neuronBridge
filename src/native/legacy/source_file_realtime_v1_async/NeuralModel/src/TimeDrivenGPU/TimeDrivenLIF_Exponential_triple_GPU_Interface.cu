@@ -39,7 +39,7 @@ __global__ void DeleteClassGPU(TimeDrivenLIF_Exponential_triple_GPU** GPU_Neural
 void TimeDrivenLIF_Exponential_triple_GPU_Interface::DestroyGPUModel() {
 	//鐠嬪啰鏁ら崗銊ョ湰閸戣姤鏆熼柨鈧В涓烶U娑撳﹦娈戠粊鐐电病閸忓啯膩閸?
 	if (this->NeuronModelOnGPU != 0) {
-		DeleteClassGPU << <1, 1 >> > (this->NeuronModelOnGPU);
+		DeleteClassGPU <<<1, 1, 0, this->computeStream>>> (this->NeuronModelOnGPU);
 		cudaFree(this->NeuronModelOnGPU);
 	}
 
@@ -130,9 +130,9 @@ void TimeDrivenLIF_Exponential_triple_GPU_Interface::InitStateVector(int Numbero
 	//閸掑棗绔峰蹇氼吀缁犳鍨庨柊宀筆U
 	//this->GPU_ID = openmpindex % NumberofGPU;
 	this->NumberOfNeuron = NumberofNeuron;
-	this->GPU_ID = GPUindex % NumberOfGPU;
-	HANDLE_ERROR(cudaSetDevice(GPUIndex[GPU_ID]));
-	HANDLE_ERROR(cudaGetDeviceProperties(&this->deviceProp, GPUIndex[GPUindex % NumberOfGPU]));
+    this->GPU_ID = npgr::ConstructionEnvironment().DeviceForQueue(GPUindex);
+    HANDLE_ERROR(cudaSetDevice(GPU_ID));
+    HANDLE_ERROR(cudaGetDeviceProperties(&this->deviceProp, GPU_ID));
 	HANDLE_ERROR(cudaEventCreate(&this->sync_event));
 	HANDLE_ERROR(cudaStreamCreate(&copyStream));
 	HANDLE_ERROR(cudaStreamCreate(&computeStream));
@@ -186,9 +186,9 @@ void TimeDrivenLIF_Exponential_triple_GPU_Interface::InitializeClassGPU2(int Num
 	//娑撶瘡PU娑撳﹦娈戠粔顖氬瀻閺傝纭堕崚鍡涘帳閸愬懎鐡?
 	this->integrationMethodGPUInterface->InitIntegrationMethodOnGPU(this->NumberOfNeuron, TotalThread);
 	//鐠嬪啰鏁ら崗銊ョ湰閸戣姤鏆熼崚娑樼紦GPU娑撳﹦娈戠粊鐐电病閸忓啯膩閸?
-	LIFTimeDrivenNeuralModel_GPU_C_Interface_InitializeClassGPU2 << <1, 1 >> > (this->NeuronModelOnGPU, integrationNameGPU, this->V_rest, this->tau, this->V_th, this->R, this->V_reset, this->t_ref, this->E_ampa, this->ampa_tau, this->E_gaba, this->gaba_tau, this->nmda_tau, this->getTimestepSize(), this->timestepdouble, this->integrationMethodGPUInterface->d_param, this->NumberOfNeuron);
+	LIFTimeDrivenNeuralModel_GPU_C_Interface_InitializeClassGPU2 <<<1, 1, 0, this->computeStream>>> (this->NeuronModelOnGPU, integrationNameGPU, this->V_rest, this->tau, this->V_th, this->R, this->V_reset, this->t_ref, this->E_ampa, this->ampa_tau, this->E_gaba, this->gaba_tau, this->nmda_tau, this->getTimestepSize(), this->timestepdouble, this->integrationMethodGPUInterface->d_param, this->NumberOfNeuron);
 	HANDLE_ERROR(cudaGetLastError());
-	HANDLE_ERROR(cudaDeviceSynchronize());
+	HANDLE_ERROR(cudaStreamSynchronize(this->computeStream));
 	HANDLE_ERROR(cudaFree(integrationNameGPU));
 }
 
@@ -201,9 +201,9 @@ __global__ void initializeVectorNeuronState_GPU2(TimeDrivenLIF_Exponential_tripl
 void TimeDrivenLIF_Exponential_triple_GPU_Interface::InitializeVectorNeuronState_GPU2() {
 	Neuron_State_Vector_Interface* State = (Neuron_State_Vector_Interface*)this->StateVector;
 	//鐠嬪啰鏁ら崗銊ョ湰閸戣姤鏆熼崚婵嗩潗閸栨湋PU娑撳﹦娈戦悩鑸碘偓浣告倻闁?
-	initializeVectorNeuronState_GPU2 << <1, 1 >> > (this->NeuronModelOnGPU, State->NumberofStateVariable, State->InitialStateGPU, State->AuxStateGPU, State->Vector_of_StateVariableGPU, State->LastUpdateGPU, State->LastSpikingGPU, State->InternalSpikeGPU, State->NumberofNeuron);
+	initializeVectorNeuronState_GPU2 <<<1, 1, 0, this->computeStream>>> (this->NeuronModelOnGPU, State->NumberofStateVariable, State->InitialStateGPU, State->AuxStateGPU, State->Vector_of_StateVariableGPU, State->LastUpdateGPU, State->LastSpikingGPU, State->InternalSpikeGPU, State->NumberofNeuron);
 	HANDLE_ERROR(cudaGetLastError());
-	HANDLE_ERROR(cudaDeviceSynchronize());
+	HANDLE_ERROR(cudaStreamSynchronize(this->computeStream));
 
 }
 
@@ -217,11 +217,11 @@ void TimeDrivenLIF_Exponential_triple_GPU_Interface::CheckType(Interconnections*
 	int Type = inter->type;
 	if (Type == 0 && this->AMPA == false) {
 		this->AMPA = true;
-		SetSynapseOnGPU << <1, 1 >> > (this->NeuronModelOnGPU, this->AMPA, this->GABA, this->NMDA, this->I_EXT);
+		SetSynapseOnGPU <<<1, 1, 0, this->computeStream>>> (this->NeuronModelOnGPU, this->AMPA, this->GABA, this->NMDA, this->I_EXT);
 	}
 	else if (Type == 1 && this->GABA == false) {
 		this->GABA = true;
-		SetSynapseOnGPU << <1, 1 >> > (this->NeuronModelOnGPU, this->AMPA, this->GABA, this->NMDA, this->I_EXT);
+		SetSynapseOnGPU <<<1, 1, 0, this->computeStream>>> (this->NeuronModelOnGPU, this->AMPA, this->GABA, this->NMDA, this->I_EXT);
 	}
 	else if (Type == 3) {
 		this->I_EXT = true;
@@ -229,11 +229,11 @@ void TimeDrivenLIF_Exponential_triple_GPU_Interface::CheckType(Interconnections*
 		inter->subindex_type = this->CurrentSynapeModel->N_connections[inter->TargetNeuron->index_in_NeuronModel];
 		// 增加该神经元的输入电流突触计数
 		this->CurrentSynapeModel->IncrementNInputCurrentSynapsesPerNeuron(inter->TargetNeuron->index_in_NeuronModel);
-		SetSynapseOnGPU << <1, 1 >> > (this->NeuronModelOnGPU, this->AMPA, this->GABA, this->NMDA, this->I_EXT);
+		SetSynapseOnGPU <<<1, 1, 0, this->computeStream>>> (this->NeuronModelOnGPU, this->AMPA, this->GABA, this->NMDA, this->I_EXT);
 	}
 	else if (Type == 2 && this->NMDA == false) {
 		this->NMDA = true;
-		SetSynapseOnGPU << <1, 1 >> > (this->NeuronModelOnGPU, this->AMPA, this->GABA, this->NMDA, this->I_EXT);
+		SetSynapseOnGPU <<<1, 1, 0, this->computeStream>>> (this->NeuronModelOnGPU, this->AMPA, this->GABA, this->NMDA, this->I_EXT);
 	}
 	else if (Type == 0 && this->AMPA == true) {
 		return;
@@ -375,7 +375,7 @@ void TimeDrivenLIF_Exponential_triple_GPU_Interface::SetParameters(std::map<std:
 		this->integrationMethodGPUInterface = Integration_method_GPU_Interface_Factory<TimeDrivenLIF_Exponential_triple_GPU_Interface>::create_Integration_method_GPU_Interface(temp_modelDescription, this);
 	}
 
-	static int debug_print_count = 0;
+	static thread_local int debug_print_count = 0;
 	if (debug_print_count < 8) {
 		++debug_print_count;
 		std::cout

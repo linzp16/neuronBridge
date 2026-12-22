@@ -9,7 +9,9 @@
 #define NEURONMODELPROPAGATIONSTRUCTURE_H
 
 class NeuronModelPropogationStructure {
+    int queue_count_ = 0;
 	public:
+        int QueueCount() const { return queue_count_; }
 		int* NumberOfDelays; //每个目标线程上面的不同延迟个数
 
 		int* AllocatedSize; //每个目标线程上面分配的内存大小

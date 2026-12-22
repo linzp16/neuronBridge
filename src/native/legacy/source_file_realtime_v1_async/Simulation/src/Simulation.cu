@@ -14,6 +14,7 @@
 #include <string>
 #include <chrono>
 #include <stdexcept>
+#include <optional>
 #include <thread>
 #include <cstdlib>
 #include <algorithm>
@@ -44,6 +45,22 @@
 #endif
 
 namespace {
+
+// No queue may enter the event loop if a peer cannot reach its barriers.
+bool PrepareWorker(const npgr::ExecutionEnvironment& env, int queue,
+                   std::optional<npgr::DeviceScope>& device, std::atomic<bool>& failed) {
+    if (env.queues == 1) return true;
+    if (omp_get_num_threads() != env.queues) failed.store(true);
+    if (queue != 0 && !env.devices.empty()) {
+        try {
+            device.emplace(env.DeviceForQueue(queue));
+        } catch (const std::exception&) {
+            failed.store(true);
+        }
+    }
+#pragma omp barrier
+    return !failed.load();
+}
 
 // Only the offline single-queue driver may leave dense work in flight.
 class DenseBatchScope {
@@ -107,9 +124,10 @@ Simulation::Simulation(const std::list<NeuronLayerDescription>& neuron_layer_lis
 Simulation::Simulation(const std::list<NeuronLayerDescription>& neuron_layer_list, const std::list<ConnectionDescription>& connection_list, const std::list<LearningRuleDescription>& learning_rule_list, const std::list<OuterDynamicDescription>& outer_dynamic_list, const std::list<InputConvDescription>& input_conv_list, int simulationsteps, float timestep, int NumberOfQueue, EventQueueType eventQueueType, int timingWheelSize) :
 	Simulation(neuron_layer_list, connection_list, learning_rule_list, outer_dynamic_list, std::list<OuterDynamicConnectionDescription>(), input_conv_list, simulationsteps, timestep, NumberOfQueue, eventQueueType, timingWheelSize) {}
 
-Simulation::Simulation(const std::list<NeuronLayerDescription>& neuron_layer_list, const std::list<ConnectionDescription>& connection_list, const std::list<LearningRuleDescription>& learning_rule_list, const std::list<OuterDynamicDescription>& outer_dynamic_list, const std::list<OuterDynamicConnectionDescription>& outer_dynamic_connection_list, const std::list<InputConvDescription>& input_conv_list, int simulationsteps, float timestep, int NumberOfQueue, EventQueueType eventQueueType, int timingWheelSize) :
+Simulation::Simulation(const std::list<NeuronLayerDescription>& neuron_layer_list, const std::list<ConnectionDescription>& connection_list, const std::list<LearningRuleDescription>& learning_rule_list, const std::list<OuterDynamicDescription>& outer_dynamic_list, const std::list<OuterDynamicConnectionDescription>& outer_dynamic_connection_list, const std::list<InputConvDescription>& input_conv_list, int simulationsteps, float timestep, int NumberOfQueue, EventQueueType eventQueueType, int timingWheelSize, std::optional<std::uint32_t> seed) :
 	network(0), EventHeap(0), totaltimesteps(simulationsteps), basetimesteps(timestep), currenttime(0), NumberOfQueue(0), SimulationEnd(0), inputSpikeDriver(0), inputCurrentDriver(0), output_spike_driver(0), file_output_spike_driver(0), file_outer_dynamic_state_driver(0), SyncThread(0), PauseThread(0), DelayMin(-1), file_output_weight_driver(0), zmq_input_output_spike_driver(0), zmq_async_input_output_spike_driver(0), WeightSaveInterval(0), CommunivationInterval(0), neuronMonitorExist(false), RealTimeRestrictionObject(0), RealtimeEnabled(false), RealtimeSlotSteps(0), PrintSimulationTime(false), eventQueueType(eventQueueType), timingWheelSize(timingWheelSize), drivers_initialized(false), outer_dynamic_spike_buffer(0), latest_outer_dynamic_state(), latest_outer_dynamic_time_step(0), has_latest_outer_dynamic_state(false), debug_monitor(0), debug_monitor_config()
 {
+    initialization_seed = seed;
 	// 采用公用构造仿真
 	npgr::sim_support::ConstructDenseAwareSimulation(
 		this,
@@ -122,9 +140,10 @@ Simulation::Simulation(const std::list<NeuronLayerDescription>& neuron_layer_lis
 		NumberOfQueue);
 }
 
-Simulation::Simulation(const npgr::streaming::NbnetReader& reader, int simulationsteps, float timestep, int NumberOfQueue, EventQueueType eventQueueType, int timingWheelSize) :
+Simulation::Simulation(const npgr::streaming::NbnetReader& reader, int simulationsteps, float timestep, int NumberOfQueue, EventQueueType eventQueueType, int timingWheelSize, std::optional<std::uint32_t> seed) :
 	network(0), EventHeap(0), totaltimesteps(simulationsteps), basetimesteps(timestep), currenttime(0), NumberOfQueue(0), SimulationEnd(0), inputSpikeDriver(0), inputCurrentDriver(0), output_spike_driver(0), file_output_spike_driver(0), file_outer_dynamic_state_driver(0), SyncThread(0), PauseThread(0), DelayMin(-1), file_output_weight_driver(0), zmq_input_output_spike_driver(0), zmq_async_input_output_spike_driver(0), WeightSaveInterval(0), CommunivationInterval(0), neuronMonitorExist(false), RealTimeRestrictionObject(0), RealtimeEnabled(false), RealtimeSlotSteps(0), PrintSimulationTime(false), eventQueueType(eventQueueType), timingWheelSize(timingWheelSize), drivers_initialized(false), outer_dynamic_spike_buffer(0), latest_outer_dynamic_state(), latest_outer_dynamic_time_step(0), has_latest_outer_dynamic_state(false), debug_monitor(0), debug_monitor_config()
 {
+    initialization_seed = seed;
 	const npgr::streaming::NbnetMetadata& metadata = reader.metadata();
 	if (!metadata.has_dense_layers && metadata.outer_dynamics.empty() &&
 		metadata.outer_dynamic_connections.empty() && metadata.input_convs.empty()) {
@@ -135,6 +154,7 @@ Simulation::Simulation(const npgr::streaming::NbnetReader& reader, int simulatio
 }
 
 Simulation::~Simulation() {
+	npgr::DeviceScope primary(execution.PrimaryDevice(), true);
 	if (this->debug_monitor != NULL) {
 		this->debug_monitor->Flush(NULL);
 		delete this->debug_monitor;
@@ -402,6 +422,8 @@ void Simulation::InitSimulation() {
 }
 
 void Simulation::RunSimulationStep(int runsteps) {
+    npgr::DeviceScope primary(execution.PrimaryDevice());
+    std::atomic<bool> setup_failed{false};
     DenseBatchScope dense_batch(!RealtimeEnabled && NumberOfQueue == 1 &&
         dense_subnetworks.size() == 1 && runsteps > 1 ? dense_subnetworks.front() : nullptr);
 	Event* newEvent;
@@ -416,12 +438,14 @@ void Simulation::RunSimulationStep(int runsteps) {
 		time = 0.0;
         bench_profile::run_step_parallel_setup_ns.fetch_add(
             bench_profile::now_ns() - thread_setup_start_ns, std::memory_order_relaxed);
-		if (NumberOfGPU > 0) {
-            const long long set_gpu_start_ns = bench_profile::now_ns();
-			this->SetOpenMPThreadToGPU(OpenmpIndex);
+        const long long set_gpu_start_ns = bench_profile::now_ns();
+        std::optional<npgr::DeviceScope> device;
+        const bool ready = PrepareWorker(execution, OpenmpIndex, device, setup_failed);
+		if (!execution.devices.empty()) {
             bench_profile::run_step_set_gpu_thread_ns.fetch_add(
                 bench_profile::now_ns() - set_gpu_start_ns, std::memory_order_relaxed);
 		}
+        if (ready) {
 		//初始化EventHeap信号灯变量
 		this->SimulationEnd[OpenmpIndex] = false;
 		// 插入相对当前仿真时刻的结束事件，而不是重复使用绝对时间 runsteps。
@@ -490,6 +514,8 @@ void Simulation::RunSimulationStep(int runsteps) {
 		}
 
 	}
+    }
+    if (setup_failed.load()) throw std::runtime_error("Unable to initialize all simulation queues or CUDA devices");
     dense_batch.Finish();
 	const long long monitor_capture_start_ns = bench_profile::now_ns();
 	this->CaptureDebugMonitorStep(this->currenttime != NULL ? this->currenttime[0] : 0, NULL);
@@ -505,6 +531,8 @@ void Simulation::RunSimulationRealtime(int runsteps) {
 	Event* newEvent;
 	int OpenmpIndex;
 	int time;
+    npgr::DeviceScope primary(execution.PrimaryDevice());
+    std::atomic<bool> setup_failed{false};
 	const int realtimeSlotSteps = this->RealtimeSlotSteps;
 	// Start supervision before processing the first slot, matching EDLUT's
 	// outer real-time kernel. Prime one slot so startup work is supervised too.
@@ -520,9 +548,8 @@ void Simulation::RunSimulationRealtime(int runsteps) {
 		OpenmpIndex = omp_get_thread_num();
 		int nextRealtimeBoundary = this->currenttime[OpenmpIndex] + realtimeSlotSteps;
 		time = 0;
-		if (NumberOfGPU > 0) {
-			this->SetOpenMPThreadToGPU(OpenmpIndex);
-		}
+        std::optional<npgr::DeviceScope> device;
+        if (PrepareWorker(execution, OpenmpIndex, device, setup_failed)) {
 		//初始化线程信号灯变量
 		this->SimulationEnd[OpenmpIndex] = false;
 		// 插入相对当前仿真时刻的结束事件，而不是重复使用绝对时间 runsteps。
@@ -585,12 +612,14 @@ void Simulation::RunSimulationRealtime(int runsteps) {
 		}
 	}
 
+    }
 	if (watchdogStarted.load()) {
 		this->RealTimeRestrictionObject->StopWatchDog();
 	}
 	if (watchdogThread.joinable()) {
 		watchdogThread.join();
 	}
+    if (setup_failed.load()) throw std::runtime_error("Unable to initialize all simulation queues or CUDA devices");
 	this->CaptureDebugMonitorStep(this->currenttime != NULL ? this->currenttime[0] : 0, NULL);
 }
 
@@ -657,8 +686,8 @@ void Simulation::WriteSpike(Spike* spike) {
 }
 
 void Simulation::SetOpenMPThreadToGPU(int threadNum) {
-	if (NumberOfGPU > 0) {
-		HANDLE_ERROR(cudaSetDevice(GPUIndex[threadNum % NumberOfGPU]));
+	if (!execution.devices.empty()) {
+		HANDLE_ERROR(cudaSetDevice(execution.DeviceForQueue(threadNum)));
 	}
 }
 

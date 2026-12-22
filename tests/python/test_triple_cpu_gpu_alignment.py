@@ -10,6 +10,43 @@ CPU_MODEL = "TimeDrivenLIF_Exponential_triple"
 GPU_MODEL = "TimeDrivenLIF_Exponential_triple_GPU"
 
 
+@pytest.mark.parametrize("queues", [(1, 2), (2, 1)])
+def test_gpu_simulations_keep_their_queue_mapping(queues):
+    def create(count):
+        network = nb.Network()
+        network.add_layer(nb.NeuronLayer.input_current(1))
+        network.add_layer(nb.NeuronLayer(GPU_MODEL, 4, output=True, monitored=True))
+        network.connect(nb.Connection(0, [1, 2, 3, 4], synapse_type=3, weight=1.0, delay=1))
+        sim = nb.Simulation(network, nb.SimulationConfig(steps=80, timestep=1.0, queues=count))
+        return sim.init()
+
+    def start(sim):
+        sim.add_external_currents([0], [0], [12.0]).run(10)
+
+    def finish(sim):
+        sim.run(70)
+        events = sorted((s["time"], s["neuron_id"]) for s in sim.output_spikes())
+        assert events
+        return events, [sim.neuron_state(i)["state_variables"] for i in range(1, 5)]
+
+    def baseline(count):
+        sim = create(count)
+        start(sim)
+        return finish(sim)
+
+    expected = [baseline(count) for count in queues]
+    first = create(queues[0])
+    start(first)
+    second = create(queues[1])
+    start(second)
+    assert finish(first) == expected[0]
+    first.reset()
+    start(first)
+    assert finish(first) == expected[0]
+    del first
+    assert finish(second) == expected[1]
+
+
 def _run(model: str, synapse_type: int | None) -> tuple[list[int], list[float]]:
     network = nb.Network()
     network.add_layer(nb.NeuronLayer.input_spike(1))

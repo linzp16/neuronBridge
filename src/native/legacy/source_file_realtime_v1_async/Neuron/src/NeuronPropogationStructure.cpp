@@ -7,14 +7,15 @@
 
 NeuronPropogationStructure::NeuronPropogationStructure(Neuron* neuron) {
 	//鍒嗛厤鍐呭瓨
-	this->NDifferentdelays = new int[NumberOfOpenMPQueues]();
-	this->NInterconnections = new int*[NumberOfOpenMPQueues];
-	this->SynapseDelayIndex = new int*[NumberOfOpenMPQueues];
-    this->SynapseDelay = new int*[NumberOfOpenMPQueues];
-	this->interconnections = new Interconnections**[NumberOfOpenMPQueues];
+	queue_count_ = neuron->QueueCount();
+	this->NDifferentdelays = new int[queue_count_]();
+	this->NInterconnections = new int*[queue_count_];
+	this->SynapseDelayIndex = new int*[queue_count_];
+    this->SynapseDelay = new int*[queue_count_];
+	this->interconnections = new Interconnections**[queue_count_];
 	int delay1, delay2;
 	//按照队列数开始循环
-	for (int i = 0; i < NumberOfOpenMPQueues; i++) {
+	for (int i = 0; i < queue_count_; i++) {
 		//濡傛灉绁炵粡鍏冨璇ラ槦鍒楁湁杩炴帴
 		if (neuron->Output_Synaps_Number[i] > 0) {
 			//鍙栧嚭绗竴涓繛鎺ョ殑寤惰繜
@@ -37,7 +38,7 @@ NeuronPropogationStructure::NeuronPropogationStructure(Neuron* neuron) {
 	}
 
 	//根据NDifferentdelays的值分配内存
-	for (int i = 0; i < NumberOfOpenMPQueues; i++) {
+	for (int i = 0; i < queue_count_; i++) {
 		//濡傛灉绁炵粡鍏冨璇ラ槦鍒楁湁杩炴帴
 		if (this->NDifferentdelays[i] > 0) {
 			this->NInterconnections[i] = new int[this->NDifferentdelays[i]]();
@@ -78,7 +79,7 @@ NeuronPropogationStructure::NeuronPropogationStructure(Neuron* neuron) {
 
 
 NeuronPropogationStructure::~NeuronPropogationStructure() {
-	for (int i = 0; i < NumberOfOpenMPQueues; i++) {
+	for (int i = 0; i < queue_count_; i++) {
 		if (this->NDifferentdelays[i] > 0) {
 			delete[] this->NInterconnections[i];
 			delete[] this->SynapseDelayIndex[i];
@@ -95,7 +96,7 @@ NeuronPropogationStructure::~NeuronPropogationStructure() {
 
 void NeuronPropogationStructure::CalculateSynapseDelayIndex(NeuronModelPropogationStructure* neuronModelPropogationStructure) {
 	//按照队列数开始循环
-	for (int i = 0; i < NumberOfOpenMPQueues; i++) {
+	for (int i = 0; i < queue_count_; i++) {
 		//濡傛灉绁炵粡鍏冨璇ラ槦鍒楁湁杩炴帴
 		if (this->NDifferentdelays[i] > 0) {
 			//按照不同延迟的个数开始循环

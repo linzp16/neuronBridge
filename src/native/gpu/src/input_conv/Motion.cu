@@ -5,6 +5,7 @@
 
 #include <stdio.h>
 #include <cassert>
+#include <stdexcept>
 #include <cuda_runtime.h>
 #include <stdio.h>
 #include <algorithm> 
@@ -798,6 +799,7 @@ __global__ void dev_sum(
 
 
 MOTION_CLASS_NAME::MOTION_CLASS_NAME(int _nrX, int _nrY, int _nrC) {
+    if (cudaStreamCreate(&stream_) != cudaSuccess) throw std::runtime_error("Cannot create InputConv stream");
 	nrX = _nrX;
 	nrY = _nrY;
     nrC = _nrC;
@@ -840,7 +842,7 @@ void MOTION_CLASS_NAME::initME() {
 
 
 	cudaMalloc(reinterpret_cast<void**>(&d_stimBuf), temporalVolumeElements * sizeof(float));
-	cudaMemset(d_stimBuf, 0, temporalVolumeElements * sizeof(float));
+	cudaMemsetAsync(d_stimBuf, 0, temporalVolumeElements * sizeof(float), stream_);
 
 
 	cudaMalloc(reinterpret_cast<void**>(&diffV1GausBufT), pixelCount * static_cast<std::size_t>(v1GaussFiltSize) * sizeof(float));
@@ -894,6 +896,8 @@ void MOTION_CLASS_NAME::initME() {
 }
 
 MOTION_CLASS_NAME::~MOTION_CLASS_NAME() {
+    cudaStreamSynchronize(stream_);
+    cudaStreamDestroy(stream_);
 	cudaFree(d_stimBuf);
 	cudaFree(diffV1GausBufT);
 	cudaFree(d_stim);
@@ -938,7 +942,8 @@ void MOTION_CLASS_NAME::calcV1complex(unsigned char* stim, float* V1comp, double
 	calcV1blur();
 	calcV1normalize();
 	calcV1direction(speed);
-	cudaMemcpy(V1comp, d_respV1c, sizeof(float) * nrX * nrY * nrDirs, GPUpointers ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost);
+	cudaMemcpyAsync(V1comp, d_respV1c, sizeof(float) * nrX * nrY * nrDirs, GPUpointers ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost, stream_);
+    if (!GPUpointers) cudaStreamSynchronize(stream_);
 }
 
 void MOTION_CLASS_NAME::calcV1complexReferenceBuffer(unsigned char* stim, float* V1comp, double speed, bool GPUpointers) {
@@ -949,7 +954,8 @@ void MOTION_CLASS_NAME::calcV1complexReferenceBuffer(unsigned char* stim, float*
 	calcV1blur();
 	calcV1normalize();
 	calcV1direction(speed);
-cudaMemcpy(V1comp, d_respV1c, sizeof(float) * nrX * nrY * nrDirs, GPUpointers ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost);
+cudaMemcpyAsync(V1comp, d_respV1c, sizeof(float) * nrX * nrY * nrDirs, GPUpointers ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost, stream_);
+    if (!GPUpointers) cudaStreamSynchronize(stream_);
 }
 
 void MOTION_CLASS_NAME::loadInput(unsigned char* stim) {
@@ -957,12 +963,12 @@ void MOTION_CLASS_NAME::loadInput(unsigned char* stim) {
 	const std::size_t pixelCount = static_cast<std::size_t>(nrX * nrY);
 	const std::size_t frameBytes = pixelCount * sizeof(float);
 
-	cudaMemcpy(d_stim, stim, nrC * nrX * nrY, cudaMemcpyHostToDevice);
+	cudaMemcpyAsync(d_stim, stim, nrC * nrX * nrY, cudaMemcpyHostToDevice, stream_);
 
 	for (int timeIndex = 1; timeIndex < nrT; ++timeIndex) {
 		const std::size_t sourceOffset = static_cast<std::size_t>(timeIndex) * pixelCount;
 		const std::size_t destinationOffset = static_cast<std::size_t>(timeIndex - 1) * pixelCount;
-		cudaMemcpy(d_stimBuf + destinationOffset, d_stimBuf + sourceOffset, frameBytes, cudaMemcpyDeviceToDevice);
+		cudaMemcpyAsync(d_stimBuf + destinationOffset, d_stimBuf + sourceOffset, frameBytes, cudaMemcpyDeviceToDevice, stream_);
 	}
 
 	float* latestGrayFrame = d_stimBuf + pixelCount * static_cast<std::size_t>(nrT - 1);
@@ -970,10 +976,10 @@ void MOTION_CLASS_NAME::loadInput(unsigned char* stim) {
 	const int blocks = iDivUp(static_cast<int>(pixelCount), threadsPerBlock);
 
 	if (nrC == 3) {
-		dev_split_RGB<<<blocks, threadsPerBlock>>>(d_stim, latestGrayFrame, static_cast<int>(pixelCount));
+		dev_split_RGB<<<blocks, threadsPerBlock, 0, stream_>>>(d_stim, latestGrayFrame, static_cast<int>(pixelCount));
 	}
 	else {
-		dev_split_gray<<<blocks, threadsPerBlock>>>(d_stim, latestGrayFrame, static_cast<int>(pixelCount));
+		dev_split_gray<<<blocks, threadsPerBlock, 0, stream_>>>(d_stim, latestGrayFrame, static_cast<int>(pixelCount));
 	}
 
 	resetResponseBuffers();
@@ -985,7 +991,7 @@ void MOTION_CLASS_NAME::loadInputReferenceBuffer(unsigned char* stim) {
 
 	const std::size_t frameBytes = pixelCount * sizeof(float);
 
-	cudaMemcpy(d_stim, stim, nrC * nrX * nrY, cudaMemcpyHostToDevice);
+	cudaMemcpyAsync(d_stim, stim, nrC * nrX * nrY, cudaMemcpyHostToDevice, stream_);
 
 	float* latestGrayFrame = d_stimBuf + pixelCount * static_cast<std::size_t>(nrT - 1);
 
@@ -994,10 +1000,10 @@ void MOTION_CLASS_NAME::loadInputReferenceBuffer(unsigned char* stim) {
 	const int blocks = iDivUp(static_cast<int>(pixelCount), threadsPerBlock);
 
 	if (nrC == 3) {
-		dev_split_RGB << <blocks, threadsPerBlock >> > (d_stim, latestGrayFrame, static_cast<int>(pixelCount));
+		dev_split_RGB << <blocks, threadsPerBlock, 0, stream_>>> (d_stim, latestGrayFrame, static_cast<int>(pixelCount));
 	}
 	else {
-		dev_split_gray << <blocks, threadsPerBlock >> > (d_stim, latestGrayFrame, static_cast<int>(pixelCount));
+		dev_split_gray << <blocks, threadsPerBlock, 0, stream_>>> (d_stim, latestGrayFrame, static_cast<int>(pixelCount));
 	}
 
 	// Match the reference project semantics: write the newest frame first,
@@ -1007,7 +1013,7 @@ void MOTION_CLASS_NAME::loadInputReferenceBuffer(unsigned char* stim) {
 
 		const std::size_t destinationOffset = static_cast<std::size_t>(timeIndex - 1) * pixelCount;
 
-		cudaMemcpy(d_stimBuf + destinationOffset, d_stimBuf + sourceOffset, frameBytes, cudaMemcpyDeviceToDevice);
+		cudaMemcpyAsync(d_stimBuf + destinationOffset, d_stimBuf + sourceOffset, frameBytes, cudaMemcpyDeviceToDevice, stream_);
 	}
 
 	resetResponseBuffers();
@@ -1025,14 +1031,14 @@ void MOTION_CLASS_NAME::resetResponseBuffers() {
 		* static_cast<std::size_t>(nrFilters)
 		* static_cast<std::size_t>(nrScales);
 
-	cudaMemset(d_resp_, 0, filterResponseElements * sizeof(float));
-	cudaMemcpy(d_scalingStimBuf, d_stimBuf, temporalVolumeBytes, cudaMemcpyDeviceToDevice);
+	cudaMemsetAsync(d_resp_, 0, filterResponseElements * sizeof(float), stream_);
+	cudaMemcpyAsync(d_scalingStimBuf, d_stimBuf, temporalVolumeBytes, cudaMemcpyDeviceToDevice, stream_);
 
 	const std::size_t directionResponseElements =
 		pixelCount
 		* static_cast<std::size_t>(nrDirs);
 
-	cudaMemset(d_respV1c, 0, directionResponseElements * sizeof(float));
+	cudaMemsetAsync(d_respV1c, 0, directionResponseElements * sizeof(float), stream_);
 
 }
 
@@ -1062,7 +1068,7 @@ void MOTION_CLASS_NAME::calcV1linear() {
 
 		const std::size_t temporalStartOffset = static_cast<std::size_t>(temporalStart) * pixelCount;
 
-		cudaMemcpy(d_v1GausBuf, d_scalingStimBuf + temporalStartOffset, V1TemporalElements * sizeof(float), cudaMemcpyDeviceToDevice);
+		cudaMemcpyAsync(d_v1GausBuf, d_scalingStimBuf + temporalStartOffset, V1TemporalElements * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
 
 		float* smoothedV1 = nullptr;
 
@@ -1075,7 +1081,7 @@ void MOTION_CLASS_NAME::calcV1linear() {
 		d_v1GausBuf = smoothedV1;
 
 		for (int orderT = 0; orderT <= 3; ++orderT) {
-			cudaMemcpy(diffV1GausBufT, d_v1GausBuf, V1TemporalElements * sizeof(float), cudaMemcpyDeviceToDevice);
+			cudaMemcpyAsync(diffV1GausBufT, d_v1GausBuf, V1TemporalElements * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
 
 			if (orderT > 0) {
 				diffV1GausBufT = diff(diffV1GausBufT, v1Sizes, orderT, 2);
@@ -1083,7 +1089,7 @@ void MOTION_CLASS_NAME::calcV1linear() {
 			for (int orderY = 0; orderY <= 3 - orderT; ++orderY) {
 				const int orderX = 3 - orderY - orderT;
 
-				cudaMemcpy(d_diffV1GausBuf, diffV1GausBufT, V1TemporalElements * sizeof(float), cudaMemcpyDeviceToDevice);
+				cudaMemcpyAsync(d_diffV1GausBuf, diffV1GausBufT, V1TemporalElements * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
 
 				if (orderX > 0) {
 					d_diffV1GausBuf = diff(d_diffV1GausBuf, v1Sizes, orderX, 0);
@@ -1107,7 +1113,7 @@ void MOTION_CLASS_NAME::calcV1linear() {
 
 	const std::size_t total_blocks = iDivUp(totalResponseElements, 128);
 
-	dev_edges << <total_blocks, 128 >> > (d_resp_, totalResponseElements, nrX, nrY);
+	dev_edges << <total_blocks, 128, 0, stream_>>> (d_resp_, totalResponseElements, nrX, nrY);
 
 
 
@@ -1117,7 +1123,7 @@ void MOTION_CLASS_NAME::calcV1linear() {
 void MOTION_CLASS_NAME::calcV1rect() {
 
 	int len = nrX * nrY * nrFilters * nrScales;
-	dev_fullRect2 << <iDivUp(nrX * nrY * nrFilters * nrScales, 128), 128 >> > (d_resp_, len, scaleV1Linear_, scaleV1FullWaveRect_);
+	dev_fullRect2 << <iDivUp(nrX * nrY * nrFilters * nrScales, 128), 128, 0, stream_>>> (d_resp_, len, scaleV1Linear_, scaleV1FullWaveRect_);
 
 }
 
@@ -1149,7 +1155,7 @@ void MOTION_CLASS_NAME::calcV1blur() {
 			iDivUp(
 				static_cast<int>(responseElements),
 				128),
-			128 >> > (
+			128, 0, stream_>>> (
 				d_resp_,
 				static_cast<float>(scaleV1Blur_),
 				static_cast<int>(responseElements));
@@ -1180,10 +1186,10 @@ void MOTION_CLASS_NAME::calcV1normalize() {
 
 	const dim3 meanGrid(iDivUp(pixelCount, 128), nrScales, 1);
 
-	dev_mean3 << <meanGrid, 128 >> > (d_resp_, d_pop, pixelCount, nrFilters);
+	dev_mean3 << <meanGrid, 128, 0, stream_>>> (d_resp_, d_pop, pixelCount, nrFilters);
 
 	if (scaleV1Complex_ != 1.0) {
-		dev_scale << <iDivUp(responseElements, 128), 128 >> > (d_resp_, static_cast<float>(scaleV1Complex_), responseElements);
+		dev_scale << <iDivUp(responseElements, 128), 128, 0, stream_>>> (d_resp_, static_cast<float>(scaleV1Complex_), responseElements);
 
 	}
 
@@ -1199,10 +1205,10 @@ void MOTION_CLASS_NAME::calcV1normalize() {
 
 	const double normScale = scaleV1NormStrength_ * scaleV1NormPopK_;
 	if (normScale != 1.0) {
-		dev_scale << <iDivUp(populationElements, 128), 128 >> > (d_pop, static_cast<float>(normScale), populationElements);
+		dev_scale << <iDivUp(populationElements, 128), 128, 0, stream_>>> (d_pop, static_cast<float>(normScale), populationElements);
 	}
 
-	dev_normalize << <meanGrid, 128 >> > (d_resp_, d_pop, pixelCount, static_cast<float>(scaleV1C50_));
+	dev_normalize << <meanGrid, 128, 0, stream_>>> (d_resp_, d_pop, pixelCount, static_cast<float>(scaleV1C50_));
 
 }
 
@@ -1236,11 +1242,11 @@ void MOTION_CLASS_NAME::calcV1direction(double speed) {
 
 	const int directionElements = pixelCount * nrDirs;
 
-	devfilt2dir<<<iDivUp(directionElements, 256) , 256>>>(d_resp_, d_respV1c, pixelCount, nrScales, nrDirs, speedIndex);
+	devfilt2dir<<<iDivUp(directionElements, 256) , 256, 0, stream_>>>(d_resp_, d_respV1c, pixelCount, nrScales, nrDirs, speedIndex);
 
 	constexpr float spontaneousFiring = 1.0f;
 
-	dev_scaleHalfRect << <iDivUp(directionElements, 128), 128 >> > (d_respV1c, directionElements, static_cast<float>(scaleV1ComplexFiring_), spontaneousFiring);
+	dev_scaleHalfRect << <iDivUp(directionElements, 128), 128, 0, stream_>>> (d_respV1c, directionElements, static_cast<float>(scaleV1ComplexFiring_), spontaneousFiring);
 
 }
 
@@ -1259,7 +1265,7 @@ void MOTION_CLASS_NAME::conv3D(float* idata, float* odata, dim3 sizes, const flo
 	const dim3 gridX(iDivUp(sizeX, validConX), sizeY * sizeZ, 1);
 
 	const dim3 blockX(CONV1_THREAD_SIZE, 1, 1);
-	dev_conv1D << <gridX, blockX >> > (idata, odata, sizeX, filt, filtlen);
+	dev_conv1D << <gridX, blockX, 0, stream_>>> (idata, odata, sizeX, filt, filtlen);
 
 	float* inputBuffer = odata;
 	float* outputBuffer = idata;
@@ -1270,7 +1276,7 @@ void MOTION_CLASS_NAME::conv3D(float* idata, float* odata, dim3 sizes, const flo
 
 	const dim3 blockN(CONVN_THREAD_SIZE1, CONVN_THREAD_SIZE2, 1);
 
-	dev_convn << <gridY, blockN >> > (inputBuffer, outputBuffer, sizeX, sizeY, sizeX, sizeX * sizeY, sizeZ, filt, filtlen);
+	dev_convn << <gridY, blockN, 0, stream_>>> (inputBuffer, outputBuffer, sizeX, sizeY, sizeX, sizeX * sizeY, sizeZ, filt, filtlen);
 
 	inputBuffer = idata;
 
@@ -1278,7 +1284,7 @@ void MOTION_CLASS_NAME::conv3D(float* idata, float* odata, dim3 sizes, const flo
 
 	const dim3 grdZ(iDivUp(sizeX, CONVN_THREAD_SIZE1), iDivUp(sizeZ, validConvN) * sizeY, 1);
 
-	dev_convn << <grdZ, blockN >> > (inputBuffer, outputBuffer, sizeX, sizeZ, sizeX * sizeY, sizeX, sizeY, filt, filtlen);
+	dev_convn << <grdZ, blockN, 0, stream_>>> (inputBuffer, outputBuffer, sizeX, sizeZ, sizeX * sizeY, sizeX, sizeY, filt, filtlen);
 }
 
 void MOTION_CLASS_NAME::conv2D(float* idata, float* odata, dim3 sizes, const float* filt, int filtlen)
@@ -1295,7 +1301,7 @@ void MOTION_CLASS_NAME::conv2D(float* idata, float* odata, dim3 sizes, const flo
 
 	const dim3 blockX(CONV1_THREAD_SIZE, 1, 1);
 
-	dev_conv1D<<< gridX, blockX>>>(idata, odata, sizeX, filt, filtlen);
+	dev_conv1D<<< gridX, blockX, 0, stream_>>>(idata, odata, sizeX, filt, filtlen);
 
 	float* inputBuffer = odata;
     float* outputBuffer = idata;
@@ -1304,7 +1310,7 @@ void MOTION_CLASS_NAME::conv2D(float* idata, float* odata, dim3 sizes, const flo
 	const dim3 gridY(iDivUp(sizeX, CONVN_THREAD_SIZE1), iDivUp(sizeY, validOutputsY) * sizeZ, 1);
 	const dim3 blockN(CONVN_THREAD_SIZE1, CONVN_THREAD_SIZE2, 1);
 
-	dev_convn << <gridY, blockN >> > (inputBuffer, outputBuffer, sizeX, sizeY, sizeX, sizeX * sizeY, sizeZ, filt, filtlen);
+	dev_convn << <gridY, blockN, 0, stream_>>> (inputBuffer, outputBuffer, sizeX, sizeY, sizeX, sizeX * sizeY, sizeZ, filt, filtlen);
 
 }
 
@@ -1361,7 +1367,7 @@ float* MOTION_CLASS_NAME::diff(float* idata, dim3 sizes, int order, int dim) {
 
 		const dim3 block(CONV1_THREAD_SIZE, 1, 1);
 
-		dev_conv1D << <grid, block >> > (idata, odata, sizeX, filter, filterLength);
+		dev_conv1D << <grid, block, 0, stream_>>> (idata, odata, sizeX, filter, filterLength);
 
 	}
 	else if (dim == 1) {
@@ -1372,7 +1378,7 @@ float* MOTION_CLASS_NAME::diff(float* idata, dim3 sizes, int order, int dim) {
 
 		const dim3 block(CONVN_THREAD_SIZE1, CONVN_THREAD_SIZE2, 1);
 
-		dev_convn << <grid, block >> > (idata, odata, sizeX, sizeY, sizeX, sizeX * sizeY, sizeZ, filter, filterLength);
+		dev_convn << <grid, block, 0, stream_>>> (idata, odata, sizeX, sizeY, sizeX, sizeX * sizeY, sizeZ, filter, filterLength);
 
 	}
 	else {
@@ -1383,7 +1389,7 @@ float* MOTION_CLASS_NAME::diff(float* idata, dim3 sizes, int order, int dim) {
 
 		const dim3 block(CONVN_THREAD_SIZE1, CONVN_THREAD_SIZE2, 1);
 
-		dev_convn << <grid, block >> > (idata, odata, sizeX, sizeZ, sizeX * sizeY, sizeX, sizeY, filter, filterLength);
+		dev_convn << <grid, block, 0, stream_>>> (idata, odata, sizeX, sizeZ, sizeX * sizeY, sizeX, sizeY, filter, filterLength);
 
 	}
 
@@ -1430,7 +1436,7 @@ void MOTION_CLASS_NAME::accumDiffStims(float* d_res_tmp, float* diffV1GausBuf, d
 
 	const int blocks = iDivUp(pixelCount, threadsperblock);
 
-	dev_accumDiffStims<<<blocks, threadsperblock>>>(d_res_tmp, diffV1GausBuf, pixelCount, derivCoeff, orderX, orderY, orderT);
+	dev_accumDiffStims<<<blocks, threadsperblock, 0, stream_>>>(d_res_tmp, diffV1GausBuf, pixelCount, derivCoeff, orderX, orderY, orderT);
 
 
 

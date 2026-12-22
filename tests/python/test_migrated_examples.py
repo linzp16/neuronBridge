@@ -1599,6 +1599,16 @@ def test_baseline_ei_main_small_run_and_batch_state():
     assert all(len(state["state_variables"]) >= 4 for state in states)
 
 
+def test_inputconv_example_global_targets():
+    from phase2_network_description import build_description
+    from inputconv_poisson_dense import build_network
+
+    for network, start, count in [(build_description(), 2, 4), (build_network(), 0, 512)]:
+        binding = network.input_convs[0]
+        assert binding.output_source_indices == list(range(count))
+        assert binding.output_target_neuron_ids == list(range(start, start + count))
+
+
 def test_baseline_pattern_motion_quick_inputconv_dense(tmp_path):
     if not nb.backend_info()["native_extension_loaded"]:
         pytest.skip("native extension is not built")
@@ -1614,7 +1624,11 @@ def test_baseline_pattern_motion_quick_inputconv_dense(tmp_path):
         lip_grid_height=1,
     )
     stimulus_path = write_stimulus_file(tmp_path / "selected_stimulus.dat", spec, mode="grating", selected_block=0)
-    sim = nb.Simulation(build_pattern_motion_network(spec, stimulus_path), nb.SimulationConfig(steps=2, timestep=1.0))
+    network = build_pattern_motion_network(spec, stimulus_path)
+    binding = network.input_convs[0]
+    assert binding.output_source_indices == list(range(spec.v1_count))
+    assert binding.output_target_neuron_ids == list(range(1, spec.v1_count + 1))
+    sim = nb.Simulation(network, nb.SimulationConfig(steps=2, timestep=1.0))
     sim.init()
     sim.set_dense_subnetwork_full_firing_export_enabled(spec.dense_name)
     sim.run(2)
@@ -1630,6 +1644,14 @@ def test_baseline_pattern_motion_quick_inputconv_dense(tmp_path):
     assert len(snapshot["membrane_v"]) == spec.total_dense_neurons
     assert len(snapshot["local_to_original_neuron_ids"]) == spec.total_dense_neurons
     assert snapshot["gpu_backend_ready"]
+
+    # Dense storage may be reordered. Compare V1 rates by original global ID.
+    poisson = next(m for m in snapshot["model_debug_states"] if "rate_hz" in m["float_state_vectors"])
+    rates = poisson["float_state_vectors"]["rate_hz"]
+    mapping = snapshot["local_to_original_neuron_ids"]
+    actual = {mapping[i]: rates[i] for i, active in enumerate(poisson["byte_state_vectors"]["active_mask"]) if active}
+    expected = {i + 1: 1.0 + value for i, value in enumerate(sim.input_conv_output(0))}
+    assert actual == pytest.approx(expected, rel=1e-6)
 
 
 def test_pattern_motion_dynamic_input_sources(tmp_path):

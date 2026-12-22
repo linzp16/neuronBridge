@@ -5,6 +5,7 @@ class PropogatedSpikeGroup;
 class NeuronModelPropogationStructure;
 class Neuron;
 class TimeDrivenInternalSpike : public InternalSpike {
+    int queue_count_ = 0;
 public:
     Neuron_State_Vector* neuron_state_vector;
     NeuronModelPropogationStructure* neuronModelPropogationStructure;

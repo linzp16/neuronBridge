@@ -180,7 +180,7 @@ public:
     bool BindInterfaceCurrentDeviceSource(const float* device_current,
                                           int interface_count,
                                           std::string* reason = nullptr);
-    // Uploads prepared host/device interface channel values into propagation buffers.
+    // Stages dirty host values only. Repeated interface flushes must not add device inputs.
     bool UploadInterfaceChannelValues(std::string* reason = nullptr);
     // Runs the unified dense neuron update kernel/runtime.
     bool RunUnifiedNeuronUpdate(std::string* reason = nullptr);
@@ -225,6 +225,7 @@ public:
 private:
     friend class DenseCudaGraphExecutor;
     mutable DenseCudaGraphExecutor graph_;
+    bool CommitDeviceInterfaceInputs(std::string* reason);
     bool SubmitGpuStep(std::string* reason);
     // Refreshes diagnostic host-side mirrors from GPU-owned firing history.
     bool RefreshHostDebugViews(std::string* reason) const;

@@ -22,6 +22,7 @@ def build_description() -> nb.Network:
     network = nb.Network()
 
     network.add_layer(nb.NeuronLayer.input_spike(2))
+    dense_start = network.neuron_count
     network.add_layer(nb.NeuronLayer.lif_double(4, dense_name="dense_demo", dense_steps_to_keep=64))
     network.connect(nb.Connection(source=0, target=[2, 3], weight=[1.0, 1.5], max_weight=2.0, delay=1))
 
@@ -66,7 +67,7 @@ def build_description() -> nb.Network:
             output_target="dense_subnetwork",
             target_dense_subnetwork_name="dense_demo",
             output_source_indices=[0, 1, 2, 3],
-            output_target_neuron_ids=[0, 1, 2, 3],
+            output_target_neuron_ids=list(range(dense_start, dense_start + 4)),
             output_scales=[1.0, 1.0, 1.0, 1.0],
         )
     )

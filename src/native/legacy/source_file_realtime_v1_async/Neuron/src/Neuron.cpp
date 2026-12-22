@@ -13,7 +13,7 @@ Neuron::Neuron():
 
 Neuron::~Neuron() {
 	if (this->Output_Synaps != 0) {
-		for (int i = 0; i < NumberOfOpenMPQueues; i++) {
+		for (int i = 0; i < queue_count_; i++) {
 			delete[] this->Output_Synaps[i];
 		}
 		delete[] this->Output_Synaps;
@@ -92,8 +92,9 @@ void Neuron::InitNeuron(int NeuronIndex, NeuronModel* NeuronModel, int index_in_
 	this->index_in_NeuronModel = index_in_NeuronModel;
 	this->Queue_index = Queue_index;
 	this->neuron_state_vector = NeuronModel->InitState();
-	this->Output_Synaps = new Interconnections**[NumberOfOpenMPQueues]();
-	this->Output_Synaps_Number = new int[NumberOfOpenMPQueues]();
+	queue_count_ = npgr::ConstructionEnvironment().queues;
+	this->Output_Synaps = new Interconnections**[queue_count_]();
+	this->Output_Synaps_Number = new int[queue_count_]();
 	this->PropogationStructure = NULL;
 	this->IsMonitor = monitor;
 	this->IsOutput = output;
@@ -102,7 +103,7 @@ void Neuron::InitNeuron(int NeuronIndex, NeuronModel* NeuronModel, int index_in_
 void Neuron::CaculateOutputDelayStructure() {
 	this->PropogationStructure = new NeuronPropogationStructure(this);
 
-	for (int i = 0; i < NumberOfOpenMPQueues; i++) {
+	for (int i = 0; i < queue_count_; i++) {
 		for (int j = 0; j < this->PropogationStructure->NDifferentdelays[i]; j++) {
 			this->neuron_model->PropogationStructure->IncludeNewDelay(i, this->PropogationStructure->SynapseDelay[i][j]);
 		}

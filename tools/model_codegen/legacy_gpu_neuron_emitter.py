@@ -291,9 +291,9 @@ void ${class_name}::UpdateState(int, int time, Simulation*) {
 
 void ${class_name}::InitStateVector(int count, int gpu_index) {
     NumberOfNeuron = count;
-    GPU_ID = gpu_index % NumberOfGPU;
-    HANDLE_ERROR(cudaSetDevice(GPUIndex[GPU_ID]));
-    HANDLE_ERROR(cudaGetDeviceProperties(&deviceProp, GPUIndex[GPU_ID]));
+    GPU_ID = npgr::ConstructionEnvironment().DeviceForQueue(gpu_index);
+    HANDLE_ERROR(cudaSetDevice(GPU_ID));
+    HANDLE_ERROR(cudaGetDeviceProperties(&deviceProp, GPU_ID));
     HANDLE_ERROR(cudaEventCreate(&sync_event));
     HANDLE_ERROR(cudaStreamCreate(&copyStream));
     HANDLE_ERROR(cudaStreamCreate(&computeStream));

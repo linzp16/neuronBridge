@@ -55,6 +55,7 @@ public:
 
     // Number of OpenMP/event queues used by the simulation.
     int NumberOfQueue;
+    std::vector<int> model_devices;
 
     // Mapping from sorted weight order back to the original connection objects.
     Interconnections** wordination;

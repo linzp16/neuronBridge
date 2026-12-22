@@ -22,6 +22,7 @@ struct BufferedActivityTimesData {
 };
 
 class BufferedActivityTime {
+    int queue_count_ = 0;
 	public:
 		int BufferSize; //缓冲区大小
 

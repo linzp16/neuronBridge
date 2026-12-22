@@ -52,6 +52,7 @@ __global__ void UpdateDenseUnifiedKernel(const unsigned char* active_mask,
                                          float dt_ms,
                                          int current_time_step,
                                          const int* device_time,
+                                         unsigned int seed,
                                          float* pending_channels,
                                          int pending_channel_count,
                                          int pending_channel_stride,
@@ -97,6 +98,7 @@ __global__ void UpdateDenseUnifiedKernel(const unsigned char* active_mask,
                     // Each model update owns the meaning and draining policy of
                     // its channels, so new models do not modify this main path.
                     DensePendingChannelDeviceView pending_view;
+                    pending_view.seed = seed;
                     pending_view.pending_channels = pending_channels;
                     pending_view.channel_count = pending_channel_count;
                     pending_view.channel_stride = pending_channel_stride;
@@ -338,7 +340,7 @@ bool DenseUnifiedNeuronRuntime::Step(const DeviceCommonBuffersView& common,
     if (!CheckCudaStatus(cudaMemsetAsync(d_current_firing_count_, 0, sizeof(int), launch.stream),
                          "reset current firing count", reason) ||
         (has_output_neurons_ &&
-         !CheckCudaStatus(cudaMemsetAsync(d_output_firing_count_, 0, sizeof(int)),
+         !CheckCudaStatus(cudaMemsetAsync(d_output_firing_count_, 0, sizeof(int), launch.stream),
                           "reset output firing count", reason))) {
         return false;
     }
@@ -349,7 +351,7 @@ bool DenseUnifiedNeuronRuntime::Step(const DeviceCommonBuffersView& common,
         UpdateDenseUnifiedKernel<decltype(model)::value>
             <<<update_launch_.blocks, update_launch_.threads, shared_bytes, launch.stream>>>(
                 d_active_mask_, d_output_neuron_mask_, fields, device_model_field_indices_,
-                dt_ms_, current_time_step, launch.device_time, common.d_pending_channels,
+                dt_ms_, current_time_step, launch.device_time, seed_, common.d_pending_channels,
                 common.pending_channel_count, common.pending_channel_stride, neuron_count_,
                 d_current_firing_ids_, d_current_firing_count_, d_current_did_fire_,
                 d_output_firing_ids_, d_output_firing_count_);

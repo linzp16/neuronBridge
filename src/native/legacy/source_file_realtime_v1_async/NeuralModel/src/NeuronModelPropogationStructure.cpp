@@ -5,11 +5,12 @@
 
 NeuronModelPropogationStructure::NeuronModelPropogationStructure() {
 	//鍒嗛厤鍐呭瓨
-	this->AllocatedSize = new int[NumberOfOpenMPQueues]();
-	this->SynapseDelay = new int*[NumberOfOpenMPQueues];
-	this->NumberOfDelays = new int[NumberOfOpenMPQueues]();
+	queue_count_ = npgr::ConstructionEnvironment().queues;
+	this->AllocatedSize = new int[queue_count_]();
+	this->SynapseDelay = new int*[queue_count_];
+	this->NumberOfDelays = new int[queue_count_]();
 
-	for (int i = 0; i < NumberOfOpenMPQueues; i++) {
+	for (int i = 0; i < queue_count_; i++) {
 		this->AllocatedSize[i] = 1;
 		this->SynapseDelay[i] = new int[1];
 	}
@@ -18,7 +19,7 @@ NeuronModelPropogationStructure::NeuronModelPropogationStructure() {
 
 
 NeuronModelPropogationStructure::~NeuronModelPropogationStructure() {
-	for (int i = 0; i < NumberOfOpenMPQueues; i++) {
+	for (int i = 0; i < queue_count_; i++) {
 		delete [] this->SynapseDelay[i];
 	}
 	delete [] this->SynapseDelay;

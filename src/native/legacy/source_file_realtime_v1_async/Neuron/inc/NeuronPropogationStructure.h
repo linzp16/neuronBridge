@@ -11,6 +11,7 @@ class Neuron;
 class NeuronModelPropogationStructure;
 
 class NeuronPropogationStructure {
+    int queue_count_ = 0;
 	public:
 
 		int* NDifferentdelays; //每个目标线程不同延迟的个数

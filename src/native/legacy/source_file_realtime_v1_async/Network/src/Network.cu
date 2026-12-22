@@ -39,9 +39,8 @@ Network::~Network() {
 			if (this->neurontypes[i] != 0) {
 				for (int j = 0; j < this->NumberOfQueue; j++) {
 					if (this->neurontypes[i][j] != 0) {
-						if (this->TimeDrivenNeuronsNumGPU != 0 && this->TimeDrivenNeuronsNumGPU[i] != 0 && this->TimeDrivenNeuronsNumGPU[i][j] > 0) {
-							HANDLE_ERROR(cudaSetDevice(GPUIndex[j % NumberOfGPU]));
-						}
+						npgr::DeviceScope device(this->neurontypes[i][j]->IsGPU && !model_devices.empty()
+						    ? model_devices[j] : -1, true);
 						delete this->neurontypes[i][j];
 					}
 				}
@@ -304,14 +303,18 @@ void Network::CreateNeuronModel(const std::list<NeuronLayerDescription>& neuron_
 }
 
 void Network::InitializeStates(int** N_neurons) {
+	model_devices.assign(this->NumberOfQueue, -1);
 	for (int z = 0; z < this->neurontypesNum; z++) {
 		for (int j = 0; j < this->NumberOfQueue; j++) {
+			if (this->neurontypes[z][j]->IsGPU)
+				model_devices[j] = npgr::ConstructionEnvironment().DeviceForQueue(j);
+			npgr::DeviceScope device(this->neurontypes[z][j]->IsGPU ? model_devices[j] : -1);
 			if (N_neurons[z][j] > 0) {
 				this->neurontypes[z][j]->InitStateVector(N_neurons[z][j], j);
 			}
 			else {
 				// 分配一个占位神经元
-				this->neurontypes[z][j]->InitStateVector(1, 0);
+				this->neurontypes[z][j]->InitStateVector(1, j);
 			}
 		}
 	}
@@ -589,6 +592,7 @@ void Network::ResetDynamicState() {
 	for (int z = 0; z < this->neurontypesNum; ++z) {
 		for (int q = 0; q < this->NumberOfQueue; ++q) {
 			if (this->neurontypes[z][q] != 0 && this->neurontypes[z][q]->StateVector != 0) {
+				npgr::DeviceScope device(this->neurontypes[z][q]->IsGPU ? model_devices[q] : -1);
 				this->neurontypes[z][q]->StateVector->ResetAllNeuronStates();
 			}
 		}

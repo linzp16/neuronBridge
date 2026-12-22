@@ -6,6 +6,7 @@
 class CurrentSynapse;
 
 class PoissonRate : public TimeDrivenModel {
+    unsigned int seed_ = 0;
 public:
     // The CPU Poisson model keeps a single per-neuron rate state. Spike input
     // and current input are interpreted as transient rate contributions.

@@ -35,7 +35,7 @@ __global__ void DeleteIzhClassGPU(TimeDrivenIzhikevic_Exponential_Decay_GPU** GP
 
 void TimeDrivenIzhikevic_Exponential_Decay_GPU_Interface::DestroyGPUModel() {
 	if (this->NeuronModelOnGPU != 0) {
-		DeleteIzhClassGPU<<<1, 1>>>(this->NeuronModelOnGPU);
+		DeleteIzhClassGPU<<<1, 1, 0, this->computeStream>>>(this->NeuronModelOnGPU);
 		cudaFree(this->NeuronModelOnGPU);
 		this->NeuronModelOnGPU = 0;
 	}
@@ -117,9 +117,9 @@ void TimeDrivenIzhikevic_Exponential_Decay_GPU_Interface::UpdateState(int index,
 
 void TimeDrivenIzhikevic_Exponential_Decay_GPU_Interface::InitStateVector(int NumberofNeuron, int GPUindex) {
 	this->NumberOfNeuron = NumberofNeuron;
-	this->GPU_ID = GPUindex % NumberOfGPU;
-	HANDLE_ERROR(cudaSetDevice(GPUIndex[GPU_ID]));
-	HANDLE_ERROR(cudaGetDeviceProperties(&this->deviceProp, GPUIndex[GPUindex % NumberOfGPU]));
+    this->GPU_ID = npgr::ConstructionEnvironment().DeviceForQueue(GPUindex);
+    HANDLE_ERROR(cudaSetDevice(GPU_ID));
+    HANDLE_ERROR(cudaGetDeviceProperties(&this->deviceProp, GPU_ID));
 	HANDLE_ERROR(cudaEventCreate(&this->sync_event));
 	HANDLE_ERROR(cudaStreamCreate(&copyStream));
 	HANDLE_ERROR(cudaStreamCreate(&computeStream));
@@ -173,7 +173,7 @@ void TimeDrivenIzhikevic_Exponential_Decay_GPU_Interface::InitializeClassGPU2(in
 	}
 	int TotalThread = this->gridsize * this->blocksize;
 	this->integrationMethodGPUInterface->InitIntegrationMethodOnGPU(this->NumberOfNeuron, TotalThread);
-	IzhTimeDrivenNeuralModel_GPU_C_Interface_InitializeClassGPU2<<<1, 1>>>(
+	IzhTimeDrivenNeuralModel_GPU_C_Interface_InitializeClassGPU2<<<1, 1, 0, this->computeStream>>>(
 		this->NeuronModelOnGPU,
 		integrationNameGPU,
 		this->a,
@@ -193,7 +193,7 @@ void TimeDrivenIzhikevic_Exponential_Decay_GPU_Interface::InitializeClassGPU2(in
 		this->integrationMethodGPUInterface->d_param,
 		this->NumberOfNeuron);
 	HANDLE_ERROR(cudaGetLastError());
-	HANDLE_ERROR(cudaDeviceSynchronize());
+	HANDLE_ERROR(cudaStreamSynchronize(this->computeStream));
 	HANDLE_ERROR(cudaFree(integrationNameGPU));
 }
 
@@ -205,9 +205,9 @@ __global__ void initializeVectorNeuronState_Izh_GPU2(TimeDrivenIzhikevic_Exponen
 
 void TimeDrivenIzhikevic_Exponential_Decay_GPU_Interface::InitializeVectorNeuronState_GPU2() {
 	Neuron_State_Vector_Interface* State = (Neuron_State_Vector_Interface*)this->StateVector;
-	initializeVectorNeuronState_Izh_GPU2<<<1, 1>>>(this->NeuronModelOnGPU, State->NumberofStateVariable, State->InitialStateGPU, State->AuxStateGPU, State->Vector_of_StateVariableGPU, State->LastUpdateGPU, State->LastSpikingGPU, State->InternalSpikeGPU, State->NumberofNeuron);
+	initializeVectorNeuronState_Izh_GPU2<<<1, 1, 0, this->computeStream>>>(this->NeuronModelOnGPU, State->NumberofStateVariable, State->InitialStateGPU, State->AuxStateGPU, State->Vector_of_StateVariableGPU, State->LastUpdateGPU, State->LastSpikingGPU, State->InternalSpikeGPU, State->NumberofNeuron);
 	HANDLE_ERROR(cudaGetLastError());
-	HANDLE_ERROR(cudaDeviceSynchronize());
+	HANDLE_ERROR(cudaStreamSynchronize(this->computeStream));
 }
 
 __global__ void SetIzhSynapseOnGPU(TimeDrivenIzhikevic_Exponential_Decay_GPU** NeuralModelGPU, bool AMPA, bool GABA, bool NMDA, bool I_EXT) {
@@ -220,21 +220,21 @@ void TimeDrivenIzhikevic_Exponential_Decay_GPU_Interface::CheckType(Interconnect
 	int Type = inter->type;
 	if (Type == 0 && this->AMPA == false) {
 		this->AMPA = true;
-		SetIzhSynapseOnGPU<<<1, 1>>>(this->NeuronModelOnGPU, this->AMPA, this->GABA, this->NMDA, this->I_EXT);
+		SetIzhSynapseOnGPU<<<1, 1, 0, this->computeStream>>>(this->NeuronModelOnGPU, this->AMPA, this->GABA, this->NMDA, this->I_EXT);
 	}
 	else if (Type == 1 && this->GABA == false) {
 		this->GABA = true;
-		SetIzhSynapseOnGPU<<<1, 1>>>(this->NeuronModelOnGPU, this->AMPA, this->GABA, this->NMDA, this->I_EXT);
+		SetIzhSynapseOnGPU<<<1, 1, 0, this->computeStream>>>(this->NeuronModelOnGPU, this->AMPA, this->GABA, this->NMDA, this->I_EXT);
 	}
 	else if (Type == 2 && this->NMDA == false) {
 		this->NMDA = true;
-		SetIzhSynapseOnGPU<<<1, 1>>>(this->NeuronModelOnGPU, this->AMPA, this->GABA, this->NMDA, this->I_EXT);
+		SetIzhSynapseOnGPU<<<1, 1, 0, this->computeStream>>>(this->NeuronModelOnGPU, this->AMPA, this->GABA, this->NMDA, this->I_EXT);
 	}
 	else if (Type == 3) {
 		this->I_EXT = true;
 		inter->subindex_type = this->CurrentSynapeModel->N_connections[inter->TargetNeuron->index_in_NeuronModel];
 		this->CurrentSynapeModel->IncrementNInputCurrentSynapsesPerNeuron(inter->TargetNeuron->index_in_NeuronModel);
-		SetIzhSynapseOnGPU<<<1, 1>>>(this->NeuronModelOnGPU, this->AMPA, this->GABA, this->NMDA, this->I_EXT);
+		SetIzhSynapseOnGPU<<<1, 1, 0, this->computeStream>>>(this->NeuronModelOnGPU, this->AMPA, this->GABA, this->NMDA, this->I_EXT);
 	}
 	else if (!(Type == 0 || Type == 1 || Type == 2)) {
 		std::cout << "Error: Type of synapse is not supported in this model" << std::endl;

@@ -33,7 +33,7 @@ __global__ void DeletePoissonRateClassGPU(PoissonRate_GPU** GPU_NeuralModel) {
 
 void PoissonRate_GPU_Interface::DestroyGPUModel() {
     if (this->NeuronModelOnGPU != 0) {
-        DeletePoissonRateClassGPU<<<1, 1>>>(this->NeuronModelOnGPU);
+        DeletePoissonRateClassGPU<<<1, 1, 0, this->computeStream>>>(this->NeuronModelOnGPU);
         cudaFree(this->NeuronModelOnGPU);
         this->NeuronModelOnGPU = 0;
     }
@@ -81,9 +81,9 @@ void PoissonRate_GPU_Interface::UpdateState(int index, int time, Simulation* sim
 
 void PoissonRate_GPU_Interface::InitStateVector(int NumberofNeuron, int GPUindex) {
     this->NumberOfNeuron = NumberofNeuron;
-    this->GPU_ID = GPUindex % NumberOfGPU;
-    HANDLE_ERROR(cudaSetDevice(GPUIndex[GPU_ID]));
-    HANDLE_ERROR(cudaGetDeviceProperties(&this->deviceProp, GPUIndex[GPU_ID]));
+    this->GPU_ID = npgr::ConstructionEnvironment().DeviceForQueue(GPUindex);
+    HANDLE_ERROR(cudaSetDevice(GPU_ID));
+    HANDLE_ERROR(cudaGetDeviceProperties(&this->deviceProp, GPU_ID));
     HANDLE_ERROR(cudaEventCreate(&this->sync_event));
     HANDLE_ERROR(cudaStreamCreate(&this->copyStream));
     HANDLE_ERROR(cudaStreamCreate(&this->computeStream));
@@ -101,9 +101,9 @@ __global__ void InitializePoissonRateClassGPU(PoissonRate_GPU** NeuralModelOnGPU
                                              float rate_bias_hz,
                                              float rate_gain_hz_per_current,
                                              int Timestep,
-                                             float timesteps) {
+                                             float timesteps, unsigned int seed) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
-        (*NeuralModelOnGPU) = new PoissonRate_GPU(rate_bias_hz, rate_gain_hz_per_current, Timestep, timesteps);
+        (*NeuralModelOnGPU) = new PoissonRate_GPU(rate_bias_hz, rate_gain_hz_per_current, Timestep, timesteps, seed);
     }
 }
 
@@ -115,14 +115,14 @@ void PoissonRate_GPU_Interface::InitializeClassGPU2(int NumberofNeuron) {
     if (needed_blocks < this->gridsize) {
         this->gridsize = needed_blocks;
     }
-    InitializePoissonRateClassGPU<<<1, 1>>>(
+    InitializePoissonRateClassGPU<<<1, 1, 0, this->computeStream>>>(
         this->NeuronModelOnGPU,
         this->rate_bias_hz,
         this->rate_gain_hz_per_current,
         this->getTimestepSize(),
-        this->timestepdouble);
+        this->timestepdouble, npgr::ConstructionEnvironment().seed.value_or(0));
     HANDLE_ERROR(cudaGetLastError());
-    HANDLE_ERROR(cudaDeviceSynchronize());
+    HANDLE_ERROR(cudaStreamSynchronize(this->computeStream));
 }
 
 __global__ void InitializePoissonRateVectorGPU(PoissonRate_GPU** NeuralModelGPU,
@@ -149,7 +149,7 @@ __global__ void InitializePoissonRateVectorGPU(PoissonRate_GPU** NeuralModelGPU,
 
 void PoissonRate_GPU_Interface::InitializeVectorNeuronState_GPU2() {
     Neuron_State_Vector_Interface* state = static_cast<Neuron_State_Vector_Interface*>(this->StateVector);
-    InitializePoissonRateVectorGPU<<<1, 1>>>(
+    InitializePoissonRateVectorGPU<<<1, 1, 0, this->computeStream>>>(
         this->NeuronModelOnGPU,
         state->NumberofStateVariable,
         state->InitialStateGPU,
@@ -160,7 +160,7 @@ void PoissonRate_GPU_Interface::InitializeVectorNeuronState_GPU2() {
         state->InternalSpikeGPU,
         state->NumberofNeuron);
     HANDLE_ERROR(cudaGetLastError());
-    HANDLE_ERROR(cudaDeviceSynchronize());
+    HANDLE_ERROR(cudaStreamSynchronize(this->computeStream));
 }
 
 void PoissonRate_GPU_Interface::InitializeInputCurrentSynapseStructure() {
@@ -185,7 +185,7 @@ void PoissonRate_GPU_Interface::CheckType(Interconnections* inter) {
         inter->subindex_type = this->CurrentSynapeModel->N_connections[inter->TargetNeuron->index_in_NeuronModel];
         this->CurrentSynapeModel->IncrementNInputCurrentSynapsesPerNeuron(inter->TargetNeuron->index_in_NeuronModel);
     }
-    SetPoissonRateSynapseOnGPU<<<1, 1>>>(this->NeuronModelOnGPU, this->Excited, this->Inhibitory, this->I_EXT);
+    SetPoissonRateSynapseOnGPU<<<1, 1, 0, this->computeStream>>>(this->NeuronModelOnGPU, this->Excited, this->Inhibitory, this->I_EXT);
 }
 
 void PoissonRate_GPU_Interface::SetParameters(std::map<std::string, boost::any> parametermap, float basetimestep) {

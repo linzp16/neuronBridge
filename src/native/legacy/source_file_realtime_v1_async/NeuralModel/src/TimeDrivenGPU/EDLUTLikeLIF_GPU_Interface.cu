@@ -33,7 +33,7 @@ __global__ void DeleteEDLUTLikeClassGPU(EDLUTLikeLIF_GPU** GPU_NeuralModel) {
 
 void EDLUTLikeLIF_GPU_Interface::DestroyGPUModel() {
     if (this->NeuronModelOnGPU != 0) {
-        DeleteEDLUTLikeClassGPU<<<1, 1>>>(this->NeuronModelOnGPU);
+        DeleteEDLUTLikeClassGPU<<<1, 1, 0, this->computeStream>>>(this->NeuronModelOnGPU);
         cudaFree(this->NeuronModelOnGPU);
     }
 }
@@ -119,9 +119,9 @@ void EDLUTLikeLIF_GPU_Interface::UpdateState(int index, int time, Simulation* si
 
 void EDLUTLikeLIF_GPU_Interface::InitStateVector(int NumberofNeuron, int GPUindex) {
     this->NumberOfNeuron = NumberofNeuron;
-    this->GPU_ID = GPUindex % NumberOfGPU;
-    HANDLE_ERROR(cudaSetDevice(GPUIndex[GPU_ID]));
-    HANDLE_ERROR(cudaGetDeviceProperties(&this->deviceProp, GPUIndex[GPUindex % NumberOfGPU]));
+    this->GPU_ID = npgr::ConstructionEnvironment().DeviceForQueue(GPUindex);
+    HANDLE_ERROR(cudaSetDevice(GPU_ID));
+    HANDLE_ERROR(cudaGetDeviceProperties(&this->deviceProp, GPU_ID));
     HANDLE_ERROR(cudaEventCreate(&this->sync_event));
     HANDLE_ERROR(cudaStreamCreate(&copyStream));
     HANDLE_ERROR(cudaStreamCreate(&computeStream));
@@ -174,7 +174,7 @@ void EDLUTLikeLIF_GPU_Interface::InitializeClassGPU2(int NumberofNeuron) {
     }
     int TotalThread = this->gridsize * this->blocksize;
     this->integrationMethodGPUInterface->InitIntegrationMethodOnGPU(this->NumberOfNeuron, TotalThread);
-    EDLUTLikeLIF_GPU_C_Interface_InitializeClassGPU2<<<1, 1>>>(
+    EDLUTLikeLIF_GPU_C_Interface_InitializeClassGPU2<<<1, 1, 0, this->computeStream>>>(
         this->NeuronModelOnGPU,
         integrationNameGPU,
         this->V_rest,
@@ -192,7 +192,7 @@ void EDLUTLikeLIF_GPU_Interface::InitializeClassGPU2(int NumberofNeuron) {
         this->integrationMethodGPUInterface->d_param,
         this->NumberOfNeuron);
     HANDLE_ERROR(cudaGetLastError());
-    HANDLE_ERROR(cudaDeviceSynchronize());
+    HANDLE_ERROR(cudaStreamSynchronize(this->computeStream));
     HANDLE_ERROR(cudaFree(integrationNameGPU));
 }
 
@@ -214,7 +214,7 @@ __global__ void initializeEDLUTLikeVectorNeuronState_GPU2(
 
 void EDLUTLikeLIF_GPU_Interface::InitializeVectorNeuronState_GPU2() {
     auto* State = (Neuron_State_Vector_Interface*) this->StateVector;
-    initializeEDLUTLikeVectorNeuronState_GPU2<<<1, 1>>>(
+    initializeEDLUTLikeVectorNeuronState_GPU2<<<1, 1, 0, this->computeStream>>>(
         this->NeuronModelOnGPU,
         State->NumberofStateVariable,
         State->InitialStateGPU,
@@ -225,7 +225,7 @@ void EDLUTLikeLIF_GPU_Interface::InitializeVectorNeuronState_GPU2() {
         State->InternalSpikeGPU,
         State->NumberofNeuron);
     HANDLE_ERROR(cudaGetLastError());
-    HANDLE_ERROR(cudaDeviceSynchronize());
+    HANDLE_ERROR(cudaStreamSynchronize(this->computeStream));
 }
 
 __global__ void SetEDLUTLikeSynapseOnGPU(EDLUTLikeLIF_GPU** NeuralModelGPU, bool Exc, bool Inh, bool I_EXT) {
@@ -238,20 +238,20 @@ void EDLUTLikeLIF_GPU_Interface::CheckType(Interconnections* inter) {
     int Type = inter->type;
     if (Type == 0 && this->Excited == false) {
         this->Excited = true;
-        SetEDLUTLikeSynapseOnGPU<<<1, 1>>>(this->NeuronModelOnGPU, this->Excited, this->Inhibitory, this->I_EXT);
+        SetEDLUTLikeSynapseOnGPU<<<1, 1, 0, this->computeStream>>>(this->NeuronModelOnGPU, this->Excited, this->Inhibitory, this->I_EXT);
     } else if (Type == 1 && this->Inhibitory == false) {
         this->Inhibitory = true;
-        SetEDLUTLikeSynapseOnGPU<<<1, 1>>>(this->NeuronModelOnGPU, this->Excited, this->Inhibitory, this->I_EXT);
+        SetEDLUTLikeSynapseOnGPU<<<1, 1, 0, this->computeStream>>>(this->NeuronModelOnGPU, this->Excited, this->Inhibitory, this->I_EXT);
     } else if (Type == 2) {
         if (this->Excited == false) {
             this->Excited = true;
         }
-        SetEDLUTLikeSynapseOnGPU<<<1, 1>>>(this->NeuronModelOnGPU, this->Excited, this->Inhibitory, this->I_EXT);
+        SetEDLUTLikeSynapseOnGPU<<<1, 1, 0, this->computeStream>>>(this->NeuronModelOnGPU, this->Excited, this->Inhibitory, this->I_EXT);
     } else if (Type == 3) {
         this->I_EXT = true;
         inter->subindex_type = this->CurrentSynapeModel->N_connections[inter->TargetNeuron->index_in_NeuronModel];
         this->CurrentSynapeModel->IncrementNInputCurrentSynapsesPerNeuron(inter->TargetNeuron->index_in_NeuronModel);
-        SetEDLUTLikeSynapseOnGPU<<<1, 1>>>(this->NeuronModelOnGPU, this->Excited, this->Inhibitory, this->I_EXT);
+        SetEDLUTLikeSynapseOnGPU<<<1, 1, 0, this->computeStream>>>(this->NeuronModelOnGPU, this->Excited, this->Inhibitory, this->I_EXT);
     } else if ((Type == 0 && this->Excited == true) || (Type == 1 && this->Inhibitory == true)) {
         return;
     } else {

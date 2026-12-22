@@ -13,6 +13,9 @@ class Motion64 {
         Motion64(int nrX, int nrY, int nrC);
 
         ~Motion64();
+        Motion64(const Motion64&) = delete;
+        Motion64& operator=(const Motion64&) = delete;
+        cudaStream_t stream() const { return stream_; }
 
         void setNumChannels(int nrC);
 
@@ -39,6 +42,7 @@ class Motion64 {
 
 
     private:
+        cudaStream_t stream_ = nullptr;
         // number of columns
         int nrX;
         // number of rows

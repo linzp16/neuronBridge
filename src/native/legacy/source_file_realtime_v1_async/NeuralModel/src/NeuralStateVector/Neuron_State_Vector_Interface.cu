@@ -3,6 +3,7 @@
 #include <iostream>
 #include "../source_file_realtime_v1_async/error/cudaerror.h"
 #include <random>
+#include "../source_file_realtime_v1_async/Openmp/inc/Openmp.h"
 
 Neuron_State_Vector_Interface::Neuron_State_Vector_Interface(int StateNumber) :Neuron_State_Vector(StateNumber, true, true),
 AuxStateCPU(0), AuxStateCount(0), AuxStateGPU(0), Vector_of_StateVariableGPU(0), LastUpdateGPU(0),
@@ -53,8 +54,7 @@ void Neuron_State_Vector_Interface::InitNeuronStateGPU(int NeuronNum, float* ini
 	//为神经元个数幅值
 	this->NumberofNeuron = NeuronNum;
 	this->AuxStateCount = N_AuxState;
-	std::random_device rd;       // 用于生成随机种子
-	std::mt19937 gen(rd());      // 随机数引擎（梅森旋转算法）
+    std::mt19937 gen(npgr::ConstructionEnvironment().NextStateSeed());
 
 	// 创建标准正态分布对象：mean = 0, stddev = 1
 	std::normal_distribution<float> dist(0.0, 1.0);
@@ -76,6 +76,12 @@ void Neuron_State_Vector_Interface::InitNeuronStateGPU(int NeuronNum, float* ini
 			this->Vector_of_StateVariable[this->NumberofNeuron * j + i] = initStateVariable[j] + sigma[j] * dist(gen);
 		}
 	}
+    // Preserve sampled SoA state separately from per-spike reset values.
+    if (npgr::ConstructionEnvironment().seed) {
+        const auto count = static_cast<std::size_t>(NumberofNeuron) * NumberofStateVariable;
+        init_Vector_of_StateVariable = new float[count];
+        memcpy(init_Vector_of_StateVariable, Vector_of_StateVariable, count * sizeof(float));
+    }
 	for (int i = 0; i < this->NumberofNeuron; i++) {
 		this->LastSpike[i] = 100000;
 	}
@@ -131,9 +137,12 @@ void Neuron_State_Vector_Interface::ResetNeuronState(int NeuronIndex) {
 }
 
 void Neuron_State_Vector_Interface::ResetAllNeuronStates() {
-	for (int neuron = 0; neuron < this->NumberofNeuron; ++neuron) {
-		this->ResetNeuronState(neuron);
-	}
+    if (init_Vector_of_StateVariable) {
+        memcpy(Vector_of_StateVariable, init_Vector_of_StateVariable,
+               sizeof(float) * NumberofNeuron * NumberofStateVariable);
+    } else {
+        for (int neuron = 0; neuron < NumberofNeuron; ++neuron) ResetNeuronState(neuron);
+    }
 
 	for (int neuron = 0; neuron < this->NumberofNeuron; ++neuron) {
 		this->LastUpdate[neuron] = 0;

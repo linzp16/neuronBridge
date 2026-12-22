@@ -1,4 +1,6 @@
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -289,6 +291,94 @@ def test_dense_firing_export_uses_step_flag_and_resets(tmp_path, monkeypatch):
     assert state["full_firing_ids"] == []
     sim.reset_dense_subnetwork(0)
     assert sim.dense_subnetwork_snapshot(0)["full_firing_ids"] == []
+
+
+@pytest.mark.parametrize("overwrite,queues", [(False, 1), (True, 1), (False, 2)])
+def test_dense_inputconv_with_external_spikes_and_local_reset(overwrite, queues):
+    targets = list(range(1, 33))
+    net = nb.Network()
+    net.add_layer(nb.NeuronLayer.input_spike(1))
+    net.add_layer(nb.NeuronLayer.poisson_rate(
+        32, dense_name="mixed", rate_bias_hz=1.0, rate_gain_hz_per_current=1.0,
+        dense_steps_to_keep=8,
+    ))
+    net.connect(nb.Connection(source=0, target=targets, weight=5.0, max_weight=8.0, delay=1))
+    net.add_input_conv(nb.InputConv.v1_bar(
+        width=2, height=2, channels=1, speed=1.5, bar_width=1, motion_period_steps=16,
+        output_target="dense_subnetwork", target_dense_subnetwork_name="mixed",
+        output_source_indices=list(range(32)), output_target_neuron_ids=targets,
+        output_pending_channel=2, output_overwrite=overwrite,
+    ))
+    sim = nb.Simulation(net, nb.SimulationConfig(steps=16, timestep=1.0, queues=queues))
+    sim.init()
+    spikes = [0, 3, 4, 10]
+    sim.add_external_spikes(spikes, [0] * len(spikes))
+    samples = []
+    for step in range(16):
+        if step == 8:
+            sim.reset_dense_subnetwork(0)
+        sim.run(1)
+        snapshot = sim.dense_subnetwork_snapshot(0)
+        ids = snapshot["local_to_original_neuron_ids"]
+        rates = snapshot["model_debug_states"][0]["float_state_vectors"]["rate_hz"]
+        current = sim.input_conv_output(0)
+        samples.append(([rates[ids.index(i)] for i in targets], list(current)))
+
+    for step, (actual, current) in enumerate(samples):
+        assert max(current) > 0
+        delta = 5.0 if step - 1 in spikes else 0.0
+        expected = [1.0 + value + delta for value in current]
+        assert actual == pytest.approx(expected, rel=0, abs=1e-6), f"step {step}"
+
+
+@pytest.mark.parametrize("first,second", [(1, 2), (2, 1)])
+def test_queue_count_survives_retained_exception(first, second):
+    if not nb.backend_info()["native_extension_loaded"]:
+        pytest.skip("native extension is not built")
+
+    # A retained traceback keeps the first simulation alive past the next init.
+    # Isolate native heap failures so pytest can report the failing queue order.
+    probe = """
+import gc
+import sys
+import traceback
+sys.path.insert(0, sys.argv[1])
+import neuronbridge as nb
+assert nb.backend_info()["native_extension_loaded"]
+
+def create(queues):
+    net = nb.Network()
+    net.add_layer(nb.NeuronLayer.input_spike(1))
+    net.add_layer(nb.NeuronLayer.lif_double(4))
+    net.connect(nb.Connection(source=0, target=[1, 2, 3, 4], weight=1.0, delay=1))
+    sim = nb.Simulation(net, nb.SimulationConfig(steps=8, timestep=1.0, queues=queues))
+    sim.init()
+    sim.add_external_spikes([0], [0])
+    sim.run(2)
+    return sim
+
+def fail():
+    sim = create(int(sys.argv[2]))
+    raise AssertionError("retain simulation")
+
+try:
+    fail()
+except AssertionError as error:
+    if str(error) != "retain simulation":
+        raise
+    retained = error.__traceback__
+other = create(int(sys.argv[3]))
+retained.tb_next.tb_frame.f_locals["sim"].run(2)
+traceback.clear_frames(retained)
+gc.collect()
+other.run(2)
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-X", "faulthandler", "-c", probe,
+         str(Path(nb.__file__).resolve().parents[1]), str(first), str(second)],
+        capture_output=True, text=True, errors="replace", timeout=90,
+    )
+    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
 
 
 def test_dense_current_persists_but_spike_delta_is_consumed_once():

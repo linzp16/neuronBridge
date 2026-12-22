@@ -173,6 +173,11 @@ class Simulation:
         return dict(self._build_stats)
 
     @property
+    def running(self) -> bool:
+        """Whether another call is currently advancing this simulation."""
+        return bool(self._native.running)
+
+    @property
     def initialized(self) -> bool:
         return bool(self._native.initialized)
 

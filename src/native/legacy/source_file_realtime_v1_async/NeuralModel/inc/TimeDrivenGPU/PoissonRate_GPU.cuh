@@ -4,6 +4,7 @@
 #include "../source_file_realtime_v1_async/NeuralModel/inc/TimeDrivenGPU/TimeDrivenNeuralModelGPU.cuh"
 
 class PoissonRate_GPU : public TimeDrivenNeuralModelGPU {
+    unsigned int seed_;
 public:
     float rate_bias_hz = 0.0f;
     float rate_gain_hz_per_current = 1.0f;
@@ -20,8 +21,9 @@ public:
     __device__ PoissonRate_GPU(float new_rate_bias_hz,
                                float new_rate_gain_hz_per_current,
                                int Timestep,
-                               float timesteps)
+                               float timesteps, unsigned int seed)
         : TimeDrivenNeuralModelGPU(Timestep, timesteps),
+          seed_(seed),
           rate_bias_hz(new_rate_bias_hz),
           rate_gain_hz_per_current(new_rate_gain_hz_per_current) {
         this->integration_method_on_GPU = 0;
@@ -57,7 +59,7 @@ public:
     __device__ float HashUniform01(int neuron_index, int time_step) const {
         unsigned int x = static_cast<unsigned int>(neuron_index) * 747796405u +
                          static_cast<unsigned int>(time_step + 1) * 2891336453u +
-                         0x9e3779b9u;
+                         0x9e3779b9u + seed_;
         x ^= x >> 16;
         x *= 2246822519u;
         x ^= x >> 13;

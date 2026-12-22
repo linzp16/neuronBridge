@@ -13,7 +13,9 @@ class Interconnections;
 #include <vector>
 
 class Neuron {
+    int queue_count_ = 0;
 	public:
+        int QueueCount() const { return queue_count_; }
 
 		int Neuron_index; //神经元在全局队列中的索引
 

@@ -1,6 +1,7 @@
 ﻿#include "../source_file_realtime_v1_async/NeuralModel/inc/NeuralStateVector/Neuron_State_Vector.h"
 #include <iostream>
 #include <random>
+#include "../source_file_realtime_v1_async/Openmp/inc/Openmp.h"
 
 
 Neuron_State_Vector::Neuron_State_Vector(int StateNumber, bool isTimedriven):
@@ -43,8 +44,7 @@ Neuron_State_Vector::~Neuron_State_Vector(){
 void Neuron_State_Vector::InitNeuronState(int NumberofNeuron, float* InitialState, float* sigma) {
     this->NumberofNeuron = NumberofNeuron;
     this->SpikeIndex = new int[this->NumberofNeuron];
-    std::random_device rd;       // 用于生成随机种子
-    std::mt19937 gen(rd());      // 随机数引擎（梅森旋转算法）
+    std::mt19937 gen(npgr::ConstructionEnvironment().NextStateSeed());
 
     // 创建标准正态分布对象：mean = 0, stddev = 1
     std::normal_distribution<float> dist(0.0, 1.0);

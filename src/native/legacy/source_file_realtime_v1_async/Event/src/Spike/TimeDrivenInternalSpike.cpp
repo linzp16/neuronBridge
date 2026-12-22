@@ -10,8 +10,9 @@
 #include "../source_file_realtime_v1_async/mainprogram/inc/BenchProfiling.h"
 TimeDrivenInternalSpike::TimeDrivenInternalSpike(int time, int QueueIndex, Neuron_State_Vector* State, NeuronModelPropogationStructure* ModelPropogationStructure, Neuron** neuron_array)
     : InternalSpike(NULL, time, QueueIndex), neuron_state_vector(State), neuronModelPropogationStructure(ModelPropogationStructure), Neurons(neuron_array) {
-    this->propogatedSpikeGroup = new PropogatedSpikeGroup**[NumberOfOpenMPQueues];
-    for (int i = 0; i < NumberOfOpenMPQueues; i++) {
+    queue_count_ = ModelPropogationStructure->QueueCount();
+    this->propogatedSpikeGroup = new PropogatedSpikeGroup**[queue_count_];
+    for (int i = 0; i < queue_count_; i++) {
         this->propogatedSpikeGroup[i] = new PropogatedSpikeGroup*[this->neuronModelPropogationStructure->NumberOfDelays[i]];
         for (int j = 0; j < this->neuronModelPropogationStructure->NumberOfDelays[i]; j++) {
             this->propogatedSpikeGroup[i][j] = new PropogatedSpikeGroup(time + this->neuronModelPropogationStructure->SynapseDelay[i][j], i);
@@ -19,7 +20,7 @@ TimeDrivenInternalSpike::TimeDrivenInternalSpike(int time, int QueueIndex, Neuro
     }
 }
 TimeDrivenInternalSpike::~TimeDrivenInternalSpike() {
-    for (int i = 0; i < NumberOfOpenMPQueues; i++) {
+    for (int i = 0; i < queue_count_; i++) {
         for (int j = 0; j < this->neuronModelPropogationStructure->NumberOfDelays[i]; j++) {
             if (this->propogatedSpikeGroup[i][j] != NULL) {
                 delete this->propogatedSpikeGroup[i][j];
@@ -42,7 +43,7 @@ void TimeDrivenInternalSpike::ProcessInternalSpikeEvent(Simulation* simulation, 
     bench_profile::internal_spike_write_spike_ns.fetch_add(
         bench_profile::now_ns() - phase_start_ns, std::memory_order_relaxed);
     bool maxflag;
-    for (int i = 0; i < NumberOfOpenMPQueues; i++) {
+    for (int i = 0; i < queue_count_; i++) {
         for (int j = 0; j < neuron->PropogationStructure->NDifferentdelays[i]; j++) {
             int index_in_neuronmodel = neuron->PropogationStructure->SynapseDelayIndex[i][j];
             phase_start_ns = bench_profile::now_ns();
@@ -123,7 +124,7 @@ void TimeDrivenInternalSpike::ProcessEvent(Simulation* simulation, RealTimeRestr
             std::memory_order_relaxed);
     }
     const long long finalize_start_ns = bench_profile::now_ns();
-    for (int i = 0; i < NumberOfOpenMPQueues; i++) {
+    for (int i = 0; i < queue_count_; i++) {
         for (int j = 0; j < this->neuronModelPropogationStructure->NumberOfDelays[i]; j++) {
             if (this->propogatedSpikeGroup[i][j]->N_Elements > 0) {
                 if (i == this->getIndex()) {

@@ -31,7 +31,7 @@ __device__ inline unsigned char UpdatePoissonRateDeviceEntry(
     }
     rate_hz_field[index] = rate_hz;
     const float fire_probability = DensePoissonFireProbability(rate_hz, dt_ms);
-    return DenseHashUniform01(index, current_time_step) < fire_probability ? 1 : 0;
+    return DenseHashUniform01(index, current_time_step, pending.seed) < fire_probability ? 1 : 0;
 }
 
 }  // namespace npgr

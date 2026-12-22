@@ -91,5 +91,5 @@ bool StepInputConvV1CudaRuntime(void* handle,
                                    runtime->d_output_rates,
                                    static_cast<double>(speed),
                                    true);
-    return cudaDeviceSynchronize() == cudaSuccess;
+    return cudaStreamSynchronize(runtime->motion->stream()) == cudaSuccess;
 }

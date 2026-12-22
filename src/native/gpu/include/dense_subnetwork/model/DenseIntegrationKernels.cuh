@@ -43,10 +43,10 @@ __device__ inline unsigned char DenseThresholdResetStep(float* membrane_v,
     return did_fire;
 }
 
-__device__ inline float DenseHashUniform01(int neuron_index, int time_step) {
+__device__ inline float DenseHashUniform01(int neuron_index, int time_step, unsigned int seed) {
     unsigned int x = static_cast<unsigned int>(neuron_index) * 747796405u +
                      static_cast<unsigned int>(time_step + 1) * 2891336453u +
-                     0x9e3779b9u;
+                     0x9e3779b9u + seed;
     x ^= x >> 16;
     x *= 2246822519u;
     x ^= x >> 13;

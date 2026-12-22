@@ -1,4 +1,5 @@
 #include "dense_subnetwork/DenseUnifiedNeuronRuntime.h"
+#include "source_file_realtime_v1_async/Openmp/inc/Openmp.h"
 
 #include "dense_subnetwork/model/DenseNeuronFieldAccess.h"
 #include "dense_subnetwork/model/DenseNeuronFieldTableBuilder.h"
@@ -84,6 +85,7 @@ bool DenseUnifiedNeuronRuntime::Initialize(const std::vector<DenseNeuronModelSpe
     }
     neuron_count_ = neuron_count;
     dt_ms_ = dt_ms;
+    seed_ = ConstructionEnvironment().seed.value_or(0);
     this->ClearHostBuildCaches();
     host_field_spans_.clear();
     debug_model_infos_.clear();

@@ -380,7 +380,7 @@ def build_pattern_motion_network(
         output_target="dense_subnetwork",
         target_dense_subnetwork_name=spec.dense_name,
         output_source_indices=list(range(spec.v1_count)),
-        output_target_neuron_ids=list(range(spec.v1_count)),
+        output_target_neuron_ids=[original_id(spec.v1_base + i) for i in range(spec.v1_count)],
         output_pending_channel=2,
         output_scale=1.0,
         output_overwrite=False,

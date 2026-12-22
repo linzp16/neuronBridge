@@ -26,6 +26,7 @@
 #include "simulation_dense/SimulationConnectionWeightRef.h"
 #include "debug_monitor/DebugMonitorTypes.h"
 #include "RealTimeRestriction.h"
+#include "../source_file_realtime_v1_async/Openmp/inc/Openmp.h"
 #include <atomic>
 #include <array>
 #include <list>
@@ -92,6 +93,8 @@ public:
     int* currenttime;
     // Number of OpenMP/event queues.
     int NumberOfQueue;
+    npgr::ExecutionEnvironment execution;
+    std::optional<std::uint32_t> initialization_seed;
     // Per-queue stop flags set by EndSimulationTime events.
     bool* SimulationEnd;
 
@@ -239,7 +242,8 @@ public:
                float timestep,
                int NumberOfQueue,
                EventQueueType eventQueueType = EVENT_QUEUE_HEAP,
-               int timingWheelSize = 0);
+               int timingWheelSize = 0,
+               std::optional<std::uint32_t> seed = std::nullopt);
 
     // Main-network-only low-memory construction from a reusable nbnet reader.
     Simulation(const npgr::streaming::NbnetReader& reader,
@@ -247,7 +251,8 @@ public:
                float timestep,
                int NumberOfQueue,
                EventQueueType eventQueueType = EVENT_QUEUE_HEAP,
-               int timingWheelSize = 0);
+               int timingWheelSize = 0,
+               std::optional<std::uint32_t> seed = std::nullopt);
 
     // Releases network, drivers, queues, and optional runtime modules.
     ~Simulation();

@@ -7,6 +7,7 @@
 namespace npgr {
 
 struct DensePendingChannelDeviceView {
+    unsigned int seed = 0;
     // Device-side view over the channel-major pending input buffer for one
     // neuron. Model update functions interpret and drain only the channels
     // they own, keeping channel semantics out of the unified kernel.

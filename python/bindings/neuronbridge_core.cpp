@@ -1,5 +1,6 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <optional>
 
 #include <array>
 #include <boost/any.hpp>
@@ -96,6 +97,7 @@ struct NativeSimulationConfig {
     int queues = 1;
     std::string event_queue = "heap";
     int timing_wheel_size = 0;
+    std::optional<std::uint32_t> seed;
 };
 
 struct NativeNetworkDescription {
@@ -150,6 +152,17 @@ EventQueueType ParseEventQueueType(const std::string& value) {
 }
 
 class NativeSimulation {
+    // Enter and leave under the GIL, including exception unwinding. Never wait
+    // on another runner with the GIL held: it needs the GIL to return.
+    bool running_ = false;
+    struct RunScope {
+        bool& running;
+        explicit RunScope(bool& flag) : running(flag) {
+            if (running) throw std::runtime_error("Simulation is already running");
+            running = true;
+        }
+        ~RunScope() { running = false; }
+    };
 public:
     NativeSimulation(const NativeNetworkDescription& network, const NativeSimulationConfig& config)
         : simulation_(new Simulation(
@@ -163,7 +176,7 @@ public:
               config.timestep,
               config.queues,
               ParseEventQueueType(config.event_queue),
-              config.timing_wheel_size)),
+              config.timing_wheel_size, config.seed)),
           initialized_(false) {
         build_stats_.mode = "in_memory";
         build_stats_.neuron_count = static_cast<std::uint64_t>(network.neuron_count());
@@ -187,7 +200,7 @@ public:
             config.timestep,
             config.queues,
             ParseEventQueueType(config.event_queue),
-            config.timing_wheel_size));
+            config.timing_wheel_size, config.seed));
         build_stats_.path = path;
         build_stats_.file_bytes = reader.file_size();
         build_stats_.metadata_bytes = reader.metadata_size();
@@ -234,6 +247,7 @@ public:
             throw py::value_error("Simulation.run steps must be positive");
         }
         this->init();
+        RunScope scope(running_);
         py::gil_scoped_release release;
         simulation_->RunSimulationStep(steps);
     }
@@ -272,6 +286,7 @@ public:
             throw py::value_error("Simulation.run_realtime steps must be positive");
         }
         this->init();
+        RunScope scope(running_);
         py::gil_scoped_release release;
         simulation_->RunSimulationRealtime(steps);
     }
@@ -324,6 +339,7 @@ public:
     }
 
     void reset() {
+        if (running_) throw std::runtime_error("Cannot reset a running Simulation");
         EnsureSimulation();
         simulation_->ResetForNextRound();
         initialized_ = true;
@@ -625,6 +641,7 @@ public:
     }
 
     void reset_dense_subnetwork(int index) {
+        if (running_) throw std::runtime_error("Cannot reset a running Simulation");
         EnsureSimulation();
         if (!simulation_->ResetDenseSubnetwork(index)) {
             throw py::index_error("dense subnetwork index is out of range or reset failed");
@@ -825,6 +842,8 @@ public:
     bool initialized() const {
         return initialized_;
     }
+
+    bool running() const { return running_; }
 
 private:
     void EnsureSimulation() const {
@@ -1744,12 +1763,13 @@ PYBIND11_MODULE(_core, module) {
         .def("to_dict", &DebugMonitorConfigToDict);
 
     py::class_<NativeSimulationConfig>(module, "SimulationConfig")
-        .def(py::init<int, float, int, std::string, int>(),
+        .def(py::init<int, float, int, std::string, int, std::optional<std::uint32_t>>(),
              py::arg("steps"),
              py::arg("timestep"),
              py::arg("queues") = 1,
              py::arg("event_queue") = "heap",
-             py::arg("timing_wheel_size") = 0)
+             py::arg("timing_wheel_size") = 0, py::arg("seed") = py::none())
+        .def_readwrite("seed", &NativeSimulationConfig::seed)
         .def_readwrite("steps", &NativeSimulationConfig::steps)
         .def_readwrite("timestep", &NativeSimulationConfig::timestep)
         .def_readwrite("queues", &NativeSimulationConfig::queues)
@@ -1762,6 +1782,7 @@ PYBIND11_MODULE(_core, module) {
             data["queues"] = config.queues;
             data["event_queue"] = config.event_queue;
             data["timing_wheel_size"] = config.timing_wheel_size;
+            if (config.seed) data["seed"] = *config.seed;
             return data;
         });
 
@@ -2042,6 +2063,7 @@ PYBIND11_MODULE(_core, module) {
              py::arg("name"),
              py::arg("q_des"),
              py::arg("qd_des"))
+        .def_property_readonly("running", &NativeSimulation::running)
         .def_property_readonly("initialized", &NativeSimulation::initialized);
 
     module.def("get_build_info", &GetBuildInfo, "Return build metadata for the native bridge.");

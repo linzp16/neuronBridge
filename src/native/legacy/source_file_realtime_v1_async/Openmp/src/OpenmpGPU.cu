@@ -1,65 +1,75 @@
-﻿#include "../source_file_realtime_v1_async/Openmp/inc/Openmp.h"
+#include "../source_file_realtime_v1_async/Openmp/inc/Openmp.h"
 #include <cuda_runtime.h>
-#include <iostream>
+#include <algorithm>
+#include <stdexcept>
+#include <random>
 
-int NumberOfOpenMPQueues;//CPU线程数
-int NumberOfGPU;//GPU个数
-int* GPUIndex;//GPU索引列表指针
+namespace npgr {
+namespace {
+thread_local ExecutionEnvironment standalone;
+thread_local const ExecutionEnvironment* constructing = nullptr;
+}
 
-/*
-* 设置 OpenMP 线程数
-*/
+ExecutionEnvironment DiscoverEnvironment(int requested) {
+    if (requested < 1) throw std::invalid_argument("Queue count must be positive");
+    ExecutionEnvironment result;
+    result.queues = std::min(requested, std::max(1, omp_get_num_procs()));
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess) {
+        cudaGetLastError();
+        return result;
+    }
+    for (int id = 0; id < count && static_cast<int>(result.devices.size()) < result.queues; ++id) {
+        cudaDeviceProp properties{};
+        if (cudaGetDeviceProperties(&properties, id) == cudaSuccess && properties.major >= 2)
+            result.devices.push_back(id);
+    }
+    return result;
+}
+
+std::uint32_t ExecutionEnvironment::NextStateSeed() const {
+    if (!seed) return std::random_device{}();
+    std::seed_seq sequence{*seed, state_index++};
+    std::uint32_t result;
+    sequence.generate(&result, &result + 1);
+    return result;
+}
+
+int ExecutionEnvironment::DeviceForQueue(int queue) const {
+    if (queue < 0) throw std::invalid_argument("Negative GPU queue index");
+    if (devices.empty()) throw std::runtime_error("No usable CUDA device for GPU model");
+    return devices[static_cast<std::size_t>(queue) % devices.size()];
+}
+
+const ExecutionEnvironment& ConstructionEnvironment() {
+    return constructing ? *constructing : standalone;
+}
+
+ConstructionScope::ConstructionScope(const ExecutionEnvironment& environment)
+    : previous_(constructing) { constructing = &environment; }
+ConstructionScope::~ConstructionScope() { constructing = previous_; }
+
+DeviceScope::DeviceScope(int device, bool cleanup) {
+    if (device < 0) return;
+    int current = -1;
+    if (cudaGetDevice(&current) != cudaSuccess) {
+        if (cleanup) return;
+        throw std::runtime_error("Cannot query current CUDA device");
+    }
+    if (current != device) {
+        if (cudaSetDevice(device) != cudaSuccess) {
+            if (cleanup) return;
+            throw std::runtime_error("Cannot select simulation CUDA device");
+        }
+        previous_ = current;
+    }
+}
+
+DeviceScope::~DeviceScope() {
+    if (previous_ >= 0) cudaSetDevice(previous_);
+}
+}
+
 void setNumberOfOpenMPQueues(int n) {
-	// 设置 CPU 线程数
-	// omp_get_max_threads() 是进程当前的可变线程设置；不能把它当作硬件上限。
-	// 例如前一个仿真设置 queues=1 后，它会变成 1，导致后续 queues=2/4
-	// 被错误地降级为单线程。使用 omp_get_num_procs() 获取稳定的处理器上限。
-	int available_processors = omp_get_num_procs();
-	if (available_processors <= 0) {
-		available_processors = omp_get_max_threads();
-	}
-	if (n > available_processors) {
-		n = available_processors;
-		std::cout << "Warning: Number of OpenMP queues exceeds available OpenMP processors. Setting it to " << n << std::endl;
-	}
-    #ifdef _OPENMP
-	    std::cout << "OpenMP support is enabled" << std::endl;
-    #else
-	    std::cout << "OpenMP support is disabled" << std::endl;
-    #endif
-	(void) omp_set_num_threads(n);
-	NumberOfOpenMPQueues = n;
-
-	
-	// 获取 GPU 数量
-	int n_Device = 0; //GPU个数
-	int validDevice = 0; //有效GPU个数(要求计算能力>=2.0，即CUDA版本大于6.5)
-	// 读取 GPU 数量
-    cudaGetDeviceCount(&n_Device);
-	if (n_Device == 0) {
-        std::cout << "Error: No GPU devices found." << std::endl;
-		NumberOfGPU = 0;
-	}
-	else {
-		GPUIndex = new int[n_Device]();
-		for (int i = 0; i < n_Device; i++) {
-			cudaDeviceProp deviceProp;
-			cudaGetDeviceProperties(&deviceProp, i);
-			if (deviceProp.major >= 2) {
-				GPUIndex[validDevice] = i;
-				validDevice++;
-			}
-		}
-		if (validDevice == 0) {
-			std::cout << "Error: No valid GPU devices found." << std::endl;
-		}
-
-		if (validDevice > NumberOfOpenMPQueues) {
-			NumberOfGPU = NumberOfOpenMPQueues;
-		}
-		else {
-			NumberOfGPU = validDevice;
-		}
-	}
-
+    npgr::standalone = npgr::DiscoverEnvironment(n);
 }

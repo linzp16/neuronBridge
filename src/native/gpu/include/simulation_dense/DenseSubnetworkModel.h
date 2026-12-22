@@ -86,7 +86,7 @@ public:
     bool BindInterfaceCurrentDeviceSource(const float* device_current,
                                           int interface_count,
                                           std::string* reason = nullptr);
-    // Prepares and uploads all pending interface state for the given timestep.
+    // Stages pending host inputs. AdvanceStep commits bound device inputs.
     bool FlushInterfaceStateBuffers(int time_step, std::string* reason = nullptr);
     // Runs one dense timestep and schedules dense outputs into the legacy queue.
     bool AdvanceStep(int time_step, EventQueue* event_queue, std::string* reason = nullptr);

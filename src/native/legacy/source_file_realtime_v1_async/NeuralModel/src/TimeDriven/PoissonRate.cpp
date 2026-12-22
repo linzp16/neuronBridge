@@ -9,10 +9,10 @@
 
 namespace {
 
-float HashUniform01(int neuron_index, int time_step) {
+float HashUniform01(int neuron_index, int time_step, unsigned int seed) {
     unsigned int x = static_cast<unsigned int>(neuron_index) * 747796405u +
                      static_cast<unsigned int>(time_step + 1) * 2891336453u +
-                     0x9e3779b9u;
+                     0x9e3779b9u + seed;
     x ^= x >> 16;
     x *= 2246822519u;
     x ^= x >> 13;
@@ -41,6 +41,7 @@ PoissonRate::~PoissonRate() {
 }
 
 void PoissonRate::InitStateVector(int NumberOfNeurons, int GPUIndex) {
+    seed_ = npgr::ConstructionEnvironment().seed.value_or(0);
     (void)GPUIndex;
     float init[] = {0.0f, 0.0f};
     float sigma[] = {0.0f, 0.0f};
@@ -64,7 +65,7 @@ void PoissonRate::UpdateState(int index, int time, Simulation* simulation) {
         rate_hz = std::max(0.0f, rate_hz);
         state[this->index_rate_hz] = rate_hz;
         const float probability = std::min(1.0f, rate_hz * dt_ms * 0.001f);
-        if (HashUniform01(neuron, time) < probability) {
+        if (HashUniform01(neuron, time, seed_) < probability) {
             this->StateVector->SpikeIndex[this->StateVector->NumberofSpike] = neuron;
             this->StateVector->NumberofSpike += 1;
             this->StateVector->LastSpike[neuron] = 0;

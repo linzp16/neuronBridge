@@ -246,6 +246,7 @@ bool DenseSubnetworkModel::BindInterfaceDeviceSource(
 }
 
 bool DenseSubnetworkModel::FlushInterfaceStateBuffers(int time_step, std::string* reason) {
+    std::lock_guard<std::mutex> lock(input_mutex_);
     const long long flush_start_ns = DenseNowNs();
     if (!runtime_.PrepareInterfaceInputsForStep(time_step, reason)) {
         return false;

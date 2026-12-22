@@ -62,9 +62,10 @@ bool DenseCudaGraphExecutor::Capture(DenseSubnetworkRuntimeGpu& runtime) {
         cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         return false;
     }
+    const auto direct = runtime.propagation_runtime_.launch_;
     runtime.propagation_runtime_.launch_ = {stream_, time_};
     const bool recorded = runtime.SubmitGpuStep(nullptr);
-    runtime.propagation_runtime_.launch_ = {};
+    runtime.propagation_runtime_.launch_ = direct;
     if (recorded) AdvanceDeviceTime<<<1, 1, 0, stream_>>>(time_);
     cudaGraph_t graph = nullptr;
     const auto end = cudaStreamEndCapture(stream_, &graph);

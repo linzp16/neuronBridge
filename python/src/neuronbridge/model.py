@@ -758,6 +758,7 @@ class SimulationConfig:
     queues: int = 1
     event_queue: str = "heap"
     timing_wheel_size: int = 0
+    seed: int | None = None
 
     def __post_init__(self) -> None:
         if self.steps <= 0:
@@ -766,6 +767,8 @@ class SimulationConfig:
             raise ValueError("SimulationConfig.timestep must be positive")
         if self.queues <= 0:
             raise ValueError("SimulationConfig.queues must be positive")
+        if self.seed is not None and (type(self.seed) is not int or not 0 <= self.seed <= 0xFFFFFFFF):
+            raise ValueError("SimulationConfig.seed must be an unsigned 32-bit integer or None")
         if self.event_queue not in {"heap", "timing_wheel"}:
             raise ValueError("SimulationConfig.event_queue must be 'heap' or 'timing_wheel'")
 
@@ -777,6 +780,7 @@ class SimulationConfig:
             self.queues,
             self.event_queue,
             self.timing_wheel_size,
+            self.seed,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -786,6 +790,7 @@ class SimulationConfig:
             "queues": self.queues,
             "event_queue": self.event_queue,
             "timing_wheel_size": self.timing_wheel_size,
+            **({"seed": self.seed} if self.seed is not None else {}),
         }
 
 

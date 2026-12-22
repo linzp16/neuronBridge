@@ -507,6 +507,8 @@ __global__ void RecordCurrentFiringsToHistoryKernel(const int* current_firing_id
 
 bool GpuPropagationRuntime::InitializeDeviceBuffers(const GpuPropagationLayout& layout, std::string* reason) {
     DestroyDeviceBuffers();
+    // Retain ordering with legacy synchronous uploads, but own all step launches.
+    if (!CheckCuda(cudaStreamCreate(&launch_.stream), "create dense step stream", reason)) return false;
     const std::vector<std::uint8_t>* host_effect_channels = &layout.synapses.effect_channel;
     const std::vector<float>* host_effect_scales = &layout.synapses.effect_scale;
     const std::vector<int>* host_plastic_rule_ids = &layout.synapses.plastic_rule_id;
@@ -1155,7 +1157,7 @@ bool GpuPropagationRuntime::InitializeDeviceBuffers(const GpuPropagationLayout& 
         const int threads = 128;
         const int blocks = CeilDivInt(config_.steps_to_keep, threads);
         // init the firing table count
-        InitializeHistoryMetadataKernel<<<blocks, threads>>>(
+        InitializeHistoryMetadataKernel<<<blocks, threads, 0, launch_.stream>>>(
             d_firing_history_time_steps_,
             d_firing_history_counts_,
             config_.steps_to_keep);
@@ -1163,7 +1165,7 @@ bool GpuPropagationRuntime::InitializeDeviceBuffers(const GpuPropagationLayout& 
             DestroyDeviceBuffers();
             return false;
         }
-        if (!CheckCuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize", reason)) {
+        if (!CheckCuda(cudaStreamSynchronize(launch_.stream), "initialize dense history", reason)) {
             DestroyDeviceBuffers();
             return false;
         }
@@ -1225,7 +1227,7 @@ bool GpuPropagationRuntime::ResetDeviceState(std::string* reason) {
     if (d_firing_history_time_steps_ != nullptr && d_firing_history_counts_ != nullptr) {
         const int threads = 128;
         const int blocks = CeilDivInt(config_.steps_to_keep, threads);
-        InitializeHistoryMetadataKernel<<<blocks, threads>>>(
+        InitializeHistoryMetadataKernel<<<blocks, threads, 0, launch_.stream>>>(
             d_firing_history_time_steps_,
             d_firing_history_counts_,
             config_.steps_to_keep);
@@ -1301,10 +1303,15 @@ bool GpuPropagationRuntime::ResetDeviceState(std::string* reason) {
     device_interface_state_count_ = 0;
     d_d2d_copy_count_ = 0;
     pending_host_view_dirty_ = false;
-    return CheckCuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize(reset propagation state)", reason);
+    return CheckCuda(cudaStreamSynchronize(launch_.stream), "reset propagation state", reason);
 }
 
 void GpuPropagationRuntime::DestroyDeviceBuffers() {
+    if (launch_.stream) {
+        cudaStreamSynchronize(launch_.stream);
+        cudaStreamDestroy(launch_.stream);
+        launch_ = {};
+    }
     if (d_iset_words_ != nullptr) {
         cudaFree(d_iset_words_);
         d_iset_words_ = nullptr;
@@ -1603,7 +1610,7 @@ bool GpuPropagationRuntime::UploadInterfaceChannelValuesDeviceGpu(
 
     const LaunchConfig1D launch =
         MakeRuntimeLaunchConfig(copy_count, 256, linear_scan_max_blocks_);
-    ApplyDeviceInterfaceChannelValuesKernel<<<launch.blocks, launch.threads>>>(
+    ApplyDeviceInterfaceChannelValuesKernel<<<launch.blocks, launch.threads, 0, launch_.stream>>>(
         d_pending_channels_,
         pending_channel_count_,
         pending_channel_stride_,
@@ -1613,7 +1620,7 @@ bool GpuPropagationRuntime::UploadInterfaceChannelValuesDeviceGpu(
         d_interface_target_neuron_ids_,
         static_cast<int>(interface_target_neuron_ids_.size()));
     if (!CheckCuda(cudaGetLastError(), "launch ApplyDeviceInterfaceChannelValuesKernel", reason) ||
-        !CheckCuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize(device interface channel values)", reason)) {
+        !CheckCuda(cudaStreamSynchronize(launch_.stream), "device interface channel values", reason)) {
         return false;
     }
     d_d2d_copy_count_ = copy_count;
@@ -1879,7 +1886,7 @@ bool GpuPropagationRuntime::RunGpuIsetPropagation(std::string* reason) {
     // Keep the learning hook adjacent to propagation while preserving synapse
     // parallelism instead of scanning connections serially inside the drain.
     if (has_dense_pre_learning_) {
-    ApplyDenseLearningPreKernel<<<launch_learning_synapse_.blocks, launch_learning_synapse_.threads>>>(
+    ApplyDenseLearningPreKernel<<<launch_learning_synapse_.blocks, launch_learning_synapse_.threads, 0, launch_.stream>>>(
             d_syn_weight_,
             d_post_synapse_ids_,
             d_syn_plastic_rule_id_,
@@ -1897,7 +1904,7 @@ bool GpuPropagationRuntime::RunGpuIsetPropagation(std::string* reason) {
         }
     }
     if (has_dense_trigger_learning_) {
-    ApplyDenseLearningTriggerKernel<<<launch_learning_synapse_.blocks, launch_learning_synapse_.threads>>>(
+    ApplyDenseLearningTriggerKernel<<<launch_learning_synapse_.blocks, launch_learning_synapse_.threads, 0, launch_.stream>>>(
             d_syn_weight_,
             d_post_synapse_ids_,
             d_syn_type_,
@@ -1953,7 +1960,7 @@ bool GpuPropagationRuntime::ApplyPostLearningFromDeviceFiringsGpu(const unsigned
     const auto start = std::chrono::steady_clock::now();
     // The neuron runtime already wrote one did-fire byte per neuron; post
     // learning can therefore scan synapses directly and test their post neuron.
-    ApplyDenseLearningPostKernel<<<launch_post_learning_.blocks, launch_post_learning_.threads>>>(
+    ApplyDenseLearningPostKernel<<<launch_post_learning_.blocks, launch_post_learning_.threads, 0, launch_.stream>>>(
         d_syn_weight_,
         d_post_synapse_ids_,
         d_syn_post_neuron_,
@@ -2010,7 +2017,7 @@ bool GpuPropagationRuntime::CommitCurrentDeviceFiringsFromExternal(int time_step
         firing_capacity,
         time_step, launch_.device_time);
     if (!CheckCuda(cudaGetLastError(), "launch RecordCurrentFiringsToHistoryKernel(external)", reason) ||
-        (!launch_.stream && !CheckCuda(cudaStreamSynchronize(nullptr), "finish dense step", reason))) {
+        (!launch_.device_time && !CheckCuda(cudaStreamSynchronize(launch_.stream), "finish dense step", reason))) {
         return false;
     }
 

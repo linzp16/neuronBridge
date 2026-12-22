@@ -108,7 +108,20 @@ std::vector<std::pair<int, int>> RunMainNetwork(const char* model_name) {
 int main() {
     try {
         setNumberOfOpenMPQueues(1);
-        Require(NumberOfGPU > 0, "no CUDA device available for generated main-network GPU test");
+        const auto* original = &npgr::ConstructionEnvironment();
+        {
+            const npgr::ExecutionEnvironment outer{4, {2, 5}};
+            npgr::ConstructionScope scope(outer);
+            Require(outer.DeviceForQueue(3) == 5, "physical GPU mapping mismatch");
+            {
+                const npgr::ExecutionEnvironment inner{1, {7}};
+                npgr::ConstructionScope nested(inner);
+                Require(npgr::ConstructionEnvironment().DeviceForQueue(0) == 7, "nested GPU mapping mismatch");
+            }
+            Require(&npgr::ConstructionEnvironment() == &outer, "outer mapping not restored");
+        }
+        Require(&npgr::ConstructionEnvironment() == original, "standalone mapping not restored");
+        Require(!npgr::ConstructionEnvironment().devices.empty(), "no CUDA device available for generated main-network GPU test");
         auto& catalog = npgr::NeuronModelCatalog::Instance();
         Require(catalog.IsSupported("CustomLifConductanceV1", npgr::NeuronBackend::LegacyGpu),
                 "generated main-network GPU backend is not advertised");

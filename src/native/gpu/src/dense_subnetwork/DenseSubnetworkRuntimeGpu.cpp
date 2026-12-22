@@ -438,6 +438,10 @@ bool DenseSubnetworkRuntimeGpu::UploadInterfaceChannelValues(std::string* reason
         }
         interface_values_dirty_ = false;
     }
+    return true;
+}
+
+bool DenseSubnetworkRuntimeGpu::CommitDeviceInterfaceInputs(std::string* reason) {
     if (device_interface_source_ != nullptr && device_interface_source_count_ > 0) {
         if (!graph_.Synchronize(reason)) return false;
         // Device-to-device records, such as InputConv -> dense current binding,
@@ -656,8 +660,8 @@ bool DenseSubnetworkRuntimeGpu::RunStep(std::string* reason) {
     if (!this->PrepareInterfaceInputsForStep(current_time_step_, reason)) {
         return false;
     }
-    // upload the interface aux neuronstate to the device
-    if (!this->UploadInterfaceChannelValues(reason)) {
+    // Device copies may accumulate. Commit once after the last host write, before either launch path.
+    if (!UploadInterfaceChannelValues(reason) || !CommitDeviceInterfaceInputs(reason)) {
         return false;
     }
     bool used = false;
