@@ -12,7 +12,8 @@ void OuterDynamicSpikeBuffer::RegisterWatchedNeurons(const std::vector<int>& neu
 
 void OuterDynamicSpikeBuffer::RecordSpike(int time, int neuron_id) {
     std::lock_guard<std::mutex> lock(this->mutex_);
-    if (!this->watched_neurons_.empty() && this->watched_neurons_.find(neuron_id) == this->watched_neurons_.end()) {
+    // An empty watch set has no consumer to retire historical spikes.
+    if (this->watched_neurons_.find(neuron_id) == this->watched_neurons_.end()) {
         return;
     }
     SpikeRecord record;

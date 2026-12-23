@@ -11,7 +11,12 @@ if(NR_ENABLE_CUDA)
            COMMAND neuronbridge_dense_cuda_smoke)
 endif()
 
-set(_nr_native_tests neuronbridge_native_lif_smoke)
+add_executable(neuronbridge_outer_dynamic_spike_buffer_test outer_dynamic_spike_buffer_test.cpp)
+target_link_libraries(neuronbridge_outer_dynamic_spike_buffer_test PRIVATE NeuronBridge::Runtime)
+add_test(NAME neuronbridge_outer_dynamic_spike_buffer_test
+         COMMAND neuronbridge_outer_dynamic_spike_buffer_test)
+
+set(_nr_native_tests neuronbridge_native_lif_smoke neuronbridge_outer_dynamic_spike_buffer_test)
 if(NR_ENABLE_CUDA)
   list(APPEND _nr_native_tests neuronbridge_dense_cuda_smoke)
 endif()

@@ -1031,8 +1031,6 @@ void ConstructStreamingMainSimulation(Simulation* simulation,
     simulation->PauseThread = new bool[simulation->NumberOfQueue]();
     simulation->SyncThread = new bool[simulation->NumberOfQueue]();
     RecreateEventQueue(simulation);
-    simulation->outer_dynamic_spike_buffer = new OuterDynamicSpikeBuffer();
-
     const streaming::NbnetMetadata& metadata = reader.metadata();
     simulation->original_to_main_neuron_id.resize(static_cast<std::size_t>(metadata.neuron_count));
     for (std::size_t index = 0; index < simulation->original_to_main_neuron_id.size(); ++index) {
@@ -1133,7 +1131,10 @@ void ConstructDenseAwareSimulationImpl(Simulation* simulation,
     simulation->SyncThread = new bool[simulation->NumberOfQueue]();
     
     RecreateEventQueue(simulation);
-    simulation->outer_dynamic_spike_buffer = new OuterDynamicSpikeBuffer();
+    // Models register their watched neurons during Initialize().
+    if (!outer_dynamic_list.empty()) {
+        simulation->outer_dynamic_spike_buffer = new OuterDynamicSpikeBuffer();
+    }
     simulation->CreateOuterDynamic(outer_dynamic_list);
     std::vector<std::vector<int> > input_conv_main_current_source_ids;
     {
